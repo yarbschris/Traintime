@@ -30,16 +30,16 @@
 //!             COBS code bytes
 //! ```
 //!
-//! A receiver collects bytes up to the delimiter, then undoes the layers in
-//! reverse: COBS, CRC check, version check, `postcard`. A frame that fails any
-//! step is dropped whole. Nothing is resent, because every frame is the whole
+//! A receiver collects bytes up to the delimiter, then [`decode`] undoes the
+//! layers in reverse: COBS, CRC check, version check, `postcard`. A frame that
+//! fails any step is dropped whole. Nothing is resent, because every frame is the whole
 //! screen: the next good one replaces whatever was lost.
 //!
 //! The largest frame is [`MAX_BYTES_ON_WIRE`] bytes, 58.6 ms at 115200 baud.
 
 use crate::{
     client_display::{CLIENT_DISPLAY_MAX_ENCODED_LEN, ClientDisplay},
-    cobs::{cobs_encode, max_encoded_len},
+    cobs::{cobs_decode, cobs_encode, max_encoded_len},
     crc::{CRC_LEN, crc32},
 };
 
@@ -136,6 +136,67 @@ pub fn encode<'a>(
     Ok(encoded)
 }
 
+/// Decodes one frame back into the [`ClientDisplay`] it carries.
+///
+/// `buf` holds one frame *without* its [`DELIMITER`](crate::DELIMITER): the
+/// bytes between two delimiters on the wire. Decoding happens in place, so
+/// `buf` is overwritten and its contents afterwards are unspecified, whether
+/// or not decoding succeeds. The returned display owns its data, so the
+/// buffer can be reused for the next frame straight away.
+///
+/// The checks run in a fixed order, and the first to fail decides the error:
+/// COBS, length, CRC, version, payload, then leftover bytes. The CRC comes
+/// before the version, so a damaged version byte reads as
+/// [`IncorrectCrc`](DecodeError::IncorrectCrc), not as a different version.
+///
+/// # Errors
+///
+/// Any [`DecodeError`]. Whatever the error, the frame should be dropped: the
+/// next good frame replaces it.
+///
+/// # Examples
+///
+/// ```
+/// use protocol::client_display::ClientDisplay;
+/// use protocol::frame;
+///
+/// // WaitingForSelection, as on the wire, with the delimiter stripped
+/// let mut buf = [0x02, 0x01, 0x05, 0xBE, 0x23, 0xC2, 0x58];
+///
+/// assert_eq!(frame::decode(&mut buf), Ok(ClientDisplay::WaitingForSelection));
+/// ```
+pub fn decode(buf: &mut [u8]) -> Result<ClientDisplay, DecodeError> {
+    let decoded = cobs_decode(buf).ok_or(DecodeError::CobsDecode)?;
+
+    let len = decoded.len();
+    if len < VERSION_LEN + CRC_LEN {
+        return Err(DecodeError::FrameTooShort);
+    }
+
+    let (checked, &crc_bytes) = decoded
+        .split_last_chunk::<CRC_LEN>()
+        .ok_or(DecodeError::FrameTooShort)?;
+
+    if crc32(checked) != u32::from_le_bytes(crc_bytes) {
+        return Err(DecodeError::IncorrectCrc);
+    }
+
+    let (&version, client_display) = checked.split_first().ok_or(DecodeError::FrameTooShort)?;
+
+    if version != VERSION_BYTE {
+        return Err(DecodeError::IncorrectVersion(version));
+    }
+
+    let (client_display, excess_bytes) = postcard::take_from_bytes::<ClientDisplay>(client_display)
+        .map_err(|_| DecodeError::MalformedFrame)?;
+
+    if !excess_bytes.is_empty() {
+        return Err(DecodeError::TrailingBytes);
+    }
+
+    Ok(client_display)
+}
+
 /// Why a frame couldn't be encoded
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncodeError {
@@ -158,6 +219,59 @@ impl core::fmt::Display for EncodeError {
     }
 }
 impl core::error::Error for EncodeError {}
+
+/// Why a frame couldn't be decoded.
+///
+/// Only [`IncorrectVersion`](DecodeError::IncorrectVersion) points to
+/// something to fix. The others mean the frame was damaged on the way (or, for
+/// [`MalformedFrame`](DecodeError::MalformedFrame) and
+/// [`TrailingBytes`](DecodeError::TrailingBytes), possibly a sender with a
+/// mismatched format that didn't bump the version), and the next frame
+/// usually decodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeError {
+    /// The frame's CRC is valid, but its version isn't [`VERSION_BYTE`]: the
+    /// sender uses another format, so the server or the firmware needs
+    /// updating. Holds the version that was received.
+    IncorrectVersion(u8),
+    /// The bytes aren't valid COBS: a zero code byte, a code byte pointing
+    /// past the end of the frame, or an empty frame. Usually bytes were lost
+    /// on the wire.
+    CobsDecode,
+    /// The CRC doesn't match the version and payload: the frame was damaged.
+    IncorrectCrc,
+    /// The version is right, but the payload isn't a valid [`ClientDisplay`]:
+    /// for example, an unknown variant or more than
+    /// [`MAX_ARRIVALS`](crate::client_display::MAX_ARRIVALS) arrivals.
+    MalformedFrame,
+    /// After COBS, the frame is too short to hold a version byte and a CRC.
+    FrameTooShort,
+    /// The payload decoded, but bytes were left over after it.
+    TrailingBytes,
+}
+
+impl core::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            DecodeError::IncorrectVersion(version) => {
+                write!(
+                    f,
+                    "version byte ({version}) does not match, check for firmware update"
+                )
+            }
+            DecodeError::CobsDecode => {
+                write!(f, "could not decode cobs frame")
+            }
+            DecodeError::IncorrectCrc => {
+                write!(f, "malformed frame: crc incorrect")
+            }
+            DecodeError::MalformedFrame => write!(f, "payload is not a valid `ClientDisplay`"),
+            DecodeError::FrameTooShort => write!(f, "malformed frame: too few bytes"),
+            DecodeError::TrailingBytes => write!(f, "malformed frame: leftover bytes"),
+        }
+    }
+}
+impl core::error::Error for DecodeError {}
 
 #[cfg(test)]
 mod tests {
@@ -332,5 +446,245 @@ mod tests {
                 "{display:?}"
             );
         }
+    }
+
+    // ---- Decoding ----
+
+    /// Decodes a copy of `frame` (no delimiter), because `decode` overwrites
+    /// its input.
+    fn decode_copy(frame: &[u8]) -> Result<ClientDisplay, DecodeError> {
+        let mut buf = frame.to_vec();
+        decode(&mut buf)
+    }
+
+    /// COBS-encodes `unencoded` as it is and strips the delimiter, as the
+    /// receiver would.
+    fn cobs_frame(unencoded: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; max_encoded_len(unencoded.len())];
+        let on_wire = cobs_encode(unencoded, &mut out).unwrap();
+        on_wire.strip_suffix(&[DELIMITER]).unwrap().to_vec()
+    }
+
+    /// `version_and_payload` followed by its correct CRC, before COBS.
+    fn with_valid_crc(version_and_payload: &[u8]) -> Vec<u8> {
+        let crc = crc32(version_and_payload).to_le_bytes();
+        [version_and_payload, &crc].concat()
+    }
+
+    /// A frame whose CRC is correct whatever `version_and_payload` holds, for
+    /// reaching the checks that come after the CRC.
+    fn frame_with_valid_crc(version_and_payload: &[u8]) -> Vec<u8> {
+        cobs_frame(&with_valid_crc(version_and_payload))
+    }
+
+    fn encoded_frame(display: &ClientDisplay) -> Vec<u8> {
+        let on_wire = encode_to_vec(display);
+        on_wire.strip_suffix(&[DELIMITER]).unwrap().to_vec()
+    }
+
+    #[test]
+    fn decodes_known_bytes() {
+        // Same golden frames as the encode tests, without the delimiter, so
+        // decode is checked against fixed bytes and not only against encode.
+        assert_eq!(
+            decode_copy(&[0x02, 0x01, 0x05, 0xBE, 0x23, 0xC2, 0x58]),
+            Ok(ClientDisplay::WaitingForSelection)
+        );
+        assert_eq!(
+            decode_copy(&[0x07, 0x01, 0x01, 0x28, 0x13, 0xC5, 0x2F]),
+            Ok(ClientDisplay::Loading)
+        );
+    }
+
+    #[test]
+    fn decodes_a_crc_with_a_zero_byte() {
+        // CRC 0x00AD5F62, see `zero_byte_in_the_crc_is_stuffed`.
+        let display = arrivals(&[Arrival::new("6", "Pelham Bay Park", 38, None).unwrap()]);
+
+        assert_eq!(decode_copy(&encoded_frame(&display)), Ok(display));
+    }
+
+    #[test]
+    fn every_display_round_trips() {
+        for display in displays() {
+            assert_eq!(decode_copy(&encoded_frame(&display)), Ok(display));
+        }
+    }
+
+    #[test]
+    fn delimiter_must_already_be_stripped() {
+        let on_wire = encode_to_vec(&ClientDisplay::Loading);
+
+        assert_eq!(decode_copy(&on_wire), Err(DecodeError::CobsDecode));
+    }
+
+    #[test]
+    fn invalid_cobs_is_rejected() {
+        // The code byte points past the end of the frame.
+        assert_eq!(
+            decode_copy(&[0x07, 0x01, 0x01]),
+            Err(DecodeError::CobsDecode)
+        );
+    }
+
+    #[test]
+    fn empty_frame_is_rejected() {
+        // Two delimiters in a row on the wire.
+        assert_eq!(decode_copy(&[]), Err(DecodeError::CobsDecode));
+    }
+
+    #[test]
+    fn frame_too_short_for_a_version_and_crc_is_rejected() {
+        // At 4 bytes the CRC is wrong too, so this also pins that the length
+        // is checked first.
+        for len in 0..VERSION_LEN + CRC_LEN {
+            let frame = cobs_frame(&vec![0x01; len]);
+
+            assert_eq!(
+                decode_copy(&frame),
+                Err(DecodeError::FrameTooShort),
+                "{len} bytes after COBS"
+            );
+        }
+    }
+
+    #[test]
+    fn crc_with_no_version_is_rejected() {
+        // The CRC of nothing is 0, so four zero bytes pass the CRC check and
+        // leave no version byte to read.
+        assert_eq!(
+            decode_copy(&frame_with_valid_crc(&[])),
+            Err(DecodeError::FrameTooShort)
+        );
+    }
+
+    #[test]
+    fn any_flipped_bit_under_cobs_is_a_crc_error() {
+        // Includes the version byte: a damaged one must read as corruption,
+        // not as another version, so the CRC is checked first.
+        for display in displays() {
+            let mut payload = [0u8; 1024];
+            let payload = postcard::to_slice(&display, &mut payload).unwrap();
+            let unencoded = with_valid_crc(&[&[VERSION_BYTE], &*payload].concat());
+
+            for byte_index in 0..unencoded.len() {
+                for bit in 0..8 {
+                    let mut corrupted = unencoded.clone();
+                    corrupted[byte_index] ^= 1 << bit;
+
+                    assert_eq!(
+                        decode_copy(&cobs_frame(&corrupted)),
+                        Err(DecodeError::IncorrectCrc),
+                        "flipped bit {bit} of byte {byte_index}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn any_flipped_bit_on_the_wire_is_rejected() {
+        // Flips COBS code bytes too, so the error can be COBS or CRC. What
+        // matters is that nothing damaged is ever drawn, and nothing panics.
+        for display in displays() {
+            let frame = encoded_frame(&display);
+
+            for byte_index in 0..frame.len() {
+                for bit in 0..8 {
+                    let mut corrupted = frame.clone();
+                    corrupted[byte_index] ^= 1 << bit;
+
+                    assert!(
+                        decode_copy(&corrupted).is_err(),
+                        "flipped bit {bit} of byte {byte_index} went undetected"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn frame_with_its_start_or_end_missing_is_rejected() {
+        // Dropped UART bytes, or a receiver that joined mid-frame.
+        for display in displays() {
+            let frame = encoded_frame(&display);
+
+            for cut in 1..frame.len() {
+                assert!(decode_copy(&frame[..cut]).is_err(), "first {cut} bytes");
+                assert!(decode_copy(&frame[cut..]).is_err(), "without first {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_version_is_rejected() {
+        for version in [0, VERSION_BYTE + 1, u8::MAX] {
+            assert_eq!(
+                decode_copy(&frame_with_valid_crc(&[version, 0x00])),
+                Err(DecodeError::IncorrectVersion(version))
+            );
+        }
+    }
+
+    #[test]
+    fn version_is_checked_before_the_payload() {
+        // Another version's payload needn't parse as this one's. The error
+        // has to say "version", or a firmware mismatch looks like corruption.
+        let version = VERSION_BYTE + 1;
+
+        assert_eq!(
+            decode_copy(&frame_with_valid_crc(&[version, 0xFF, 0xFF])),
+            Err(DecodeError::IncorrectVersion(version))
+        );
+        assert_eq!(
+            decode_copy(&frame_with_valid_crc(&[version])),
+            Err(DecodeError::IncorrectVersion(version))
+        );
+    }
+
+    #[test]
+    fn malformed_payload_is_rejected() {
+        let nine_arrivals = [&[0x04, 0x09][..], &[0x00; 9 * 4]].concat();
+        let cases: [(&str, &[u8]); 4] = [
+            ("no payload", &[]),
+            ("unknown variant", &[0x05]),
+            ("list shorter than its length", &[0x04, 0x01]),
+            ("more than MAX_ARRIVALS", &nine_arrivals),
+        ];
+
+        for (case, payload) in cases {
+            let frame = frame_with_valid_crc(&[&[VERSION_BYTE], payload].concat());
+            let result = decode_copy(&frame);
+
+            assert!(
+                matches!(result, Err(DecodeError::MalformedFrame)),
+                "{case}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bytes_after_the_payload_are_rejected() {
+        // A valid CRC, so these bytes were sent on purpose: the sender's
+        // format isn't this one.
+        for leftover in [0x00, 0x01, 0xFF] {
+            assert_eq!(
+                decode_copy(&frame_with_valid_crc(&[VERSION_BYTE, 0x01, leftover])),
+                Err(DecodeError::TrailingBytes)
+            );
+        }
+    }
+
+    #[test]
+    fn frame_longer_than_max_frame_len_is_rejected() {
+        // decode needs no length limit of its own: a frame this long fails
+        // the CRC, or has bytes left over after the payload.
+        let mut noise = vec![0x01; MAX_FRAME_LEN + 1];
+        assert_eq!(decode(&mut noise), Err(DecodeError::IncorrectCrc));
+
+        let padding = [0x07; MAX_FRAME_LEN];
+        let frame = frame_with_valid_crc(&[&[VERSION_BYTE, 0x01], &padding[..]].concat());
+        assert!(frame.len() > MAX_FRAME_LEN);
+        assert_eq!(decode_copy(&frame), Err(DecodeError::TrailingBytes));
     }
 }
