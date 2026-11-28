@@ -1,3 +1,42 @@
+//! Frames: how a [`ClientDisplay`] travels over the UART link.
+//!
+//! A frame is built in three layers:
+//!
+//! ```text
+//! unencoded:  [version: 1 byte][postcard(ClientDisplay)][CRC-32: 4 bytes, little-endian]
+//! frame:      COBS(unencoded)
+//! on wire:    frame, then the 00 delimiter
+//! ```
+//!
+//! - **Version:** [`VERSION_BYTE`], so a receiver can drop frames in a format
+//!   it doesn't know.
+//! - **Payload:** the display, serialized with `postcard`.
+//! - **CRC:** CRC-32/ISO-HDLC over the version and the payload. Covering the
+//!   version means a damaged version byte reads as corruption, not as a newer
+//!   sender.
+//! - **COBS:** removes every `00` from the bytes above, so the
+//!   [`DELIMITER`](crate::DELIMITER) marks the end of a frame and nothing
+//!   else.
+//!
+//! For example, [`ClientDisplay::WaitingForSelection`] (variant `00`):
+//!
+//! ```text
+//! unencoded:     01 00 BE 23 C2 58
+//!                ^^ ^^ ^^^^^^^^^^^ CRC 0x58C223BE
+//!                |  payload
+//!                version
+//! on wire:    02 01 05 BE 23 C2 58 00
+//!             ^^    ^^             ^^ delimiter
+//!             COBS code bytes
+//! ```
+//!
+//! A receiver collects bytes up to the delimiter, then undoes the layers in
+//! reverse: COBS, CRC check, version check, `postcard`. A frame that fails any
+//! step is dropped whole. Nothing is resent, because every frame is the whole
+//! screen: the next good one replaces whatever was lost.
+//!
+//! The largest frame is [`MAX_BYTES_ON_WIRE`] bytes, 58.6 ms at 115200 baud.
+
 use crate::{
     client_display::{CLIENT_DISPLAY_MAX_ENCODED_LEN, ClientDisplay},
     cobs::{cobs_encode, max_encoded_len},
@@ -12,8 +51,8 @@ const UNENCODED_MAX_LEN: usize = VERSION_LEN + CLIENT_DISPLAY_MAX_ENCODED_LEN + 
 pub const MAX_BYTES_ON_WIRE: usize = max_encoded_len(UNENCODED_MAX_LEN);
 /// Maximum length of a frame of `[Version][ClientDisplay][CRC]`, excludes `00` delimiter
 pub const MAX_FRAME_LEN: usize = MAX_BYTES_ON_WIRE - 1;
-/// First byte of a frame, encodes the frame version. Frames with unrecognized version are dropped.
-/// Bumped on breaking changes.
+/// First byte of a frame before COBS, encodes the frame version. Frames with unrecognized version
+/// are dropped. Bumped on breaking changes.
 pub const VERSION_BYTE: u8 = 1;
 
 const BAUD_RATE: usize = 115_200;
@@ -26,6 +65,35 @@ const _: () = assert!(
     "a worst-case frame takes too long to send"
 );
 
+/// Encodes `client_display` as one frame, ready to send.
+///
+/// Returns the bytes to put on the wire: a slice of the front of `out`, ending
+/// with the [`DELIMITER`](crate::DELIMITER). See the [module docs](self) for
+/// the layout.
+///
+/// `out` is sized for the largest possible frame, so any display fits. Its
+/// previous contents don't matter, so one buffer can be reused for every
+/// frame; bytes after the returned slice are left over and must not be sent.
+///
+/// # Errors
+///
+/// [`EncodeError::IncorrectConstants`] if an internal buffer or `out` is too
+/// small. No display can cause this: it means this crate's size constants are
+/// wrong, which the worst-case tests guard against. The contents of `out` are
+/// then unspecified.
+///
+/// # Examples
+///
+/// ```
+/// use protocol::client_display::ClientDisplay;
+/// use protocol::frame::{self, MAX_BYTES_ON_WIRE};
+///
+/// let mut out = [0u8; MAX_BYTES_ON_WIRE];
+/// let on_wire = frame::encode(&ClientDisplay::WaitingForSelection, &mut out)?;
+///
+/// assert_eq!(on_wire, [0x02, 0x01, 0x05, 0xBE, 0x23, 0xC2, 0x58, 0x00]);
+/// # Ok::<(), frame::EncodeError>(())
+/// ```
 pub fn encode<'a>(
     client_display: &ClientDisplay,
     out: &'a mut [u8; MAX_BYTES_ON_WIRE],
