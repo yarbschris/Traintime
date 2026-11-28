@@ -10,3 +10,5 @@ mod crc;
 pub mod arrival;
 pub mod client_display;
 pub mod frame;
+
+pub use cobs::DELIMITER;

@@ -21,12 +21,16 @@
 //!           code bytes
 //! ```
 //!
-//! Overhead is one code byte per 254 data bytes, at least one, plus the
-//! delimiter. [`cobs_encode`] writes the delimiter; [`cobs_decode`] expects
-//! it to have been stripped by the receiver.
+//! Overhead is at least one code byte, at most one per 254 data bytes
+//! (rounded up), plus the delimiter. [`cobs_encode`] writes the delimiter;
+//! [`cobs_decode`] expects the receiver to have stripped it.
 
-/// The byte COBS removes from the data. Also written as the frame delimiter,
-/// and as a placeholder for a code byte until its block is finished.
+/// Marks the end of a frame on the wire. The COBS encoder removes this byte
+/// from the data and the decoder puts it back.
+///
+/// Receivers should split on this constant, but it isn't configurable: code
+/// bytes take every value from 1 to 255, so any other delimiter would collide
+/// with them.
 pub const DELIMITER: u8 = 0;
 
 /// The largest code byte: a full block with no zero after it.
@@ -35,12 +39,12 @@ const MAX_CODE: u8 = 0xFF;
 /// Most data bytes one block can hold: `MAX_CODE` counts the code byte too.
 const MAX_BLOCK_DATA_LEN: usize = MAX_CODE as usize - 1;
 
-/// Worst-case length of `cobs_encode` output for `n` input bytes, including
-/// the `0x00` delimiter.
+/// Worst-case length of [`cobs_encode`] output for `n` input bytes, including
+/// the [`DELIMITER`].
 ///
-/// That's the data, one code byte per started block of
-/// `MAX_BLOCK_DATA_LEN` bytes (at least one, even for empty input), and the
-/// delimiter. Inputs with no zeros reach it exactly.
+/// That's the data, one code byte per started block of 254 bytes (at least
+/// one, even for empty input), and the delimiter. Inputs with no zeros reach
+/// it exactly.
 pub const fn max_encoded_len(n: usize) -> usize {
     let code_bytes = if n == 0 {
         1
@@ -50,52 +54,7 @@ pub const fn max_encoded_len(n: usize) -> usize {
     n + code_bytes + 1
 }
 
-/// Decodes one COBS frame in place.
-///
-/// `buf` holds the frame *without* its trailing `0x00` delimiter. The decoded
-/// data is written to the front of `buf` and returned as a slice of it.
-/// Decoding in place is safe because the output is
-/// always shorter than the input and is written behind the read position.
-///
-/// Returns `None` if the frame is corrupt: it is empty, has a zero code byte,
-/// or has a code byte pointing past the end of `buf`. Zeros inside data bytes
-/// are not checked for, because a receiver that splits on `0x00` cannot
-/// produce them. On `None`, the contents of `buf` are unspecified.
-pub fn cobs_decode(buf: &mut [u8]) -> Option<&[u8]> {
-    // A valid encoding has at least one byte
-    if buf.is_empty() {
-        return None;
-    }
-    let mut read: usize = 0;
-    let mut write: usize = 0;
-
-    while read < buf.len() {
-        let val_code_byte = usize::from(buf[read]);
-        // Corrupt
-        if val_code_byte == DELIMITER as usize {
-            return None;
-        }
-        let next_code_byte_index = read + val_code_byte;
-
-        // Corrupt
-        if next_code_byte_index > buf.len() {
-            return None;
-        }
-
-        buf.copy_within(read + 1..next_code_byte_index, write);
-        read = next_code_byte_index;
-        write += val_code_byte - 1;
-
-        // A code below 0xFF means that a zero followed this block, unless it was the last one
-        if val_code_byte != usize::from(MAX_CODE) && read < buf.len() {
-            write = copy_byte(buf, DELIMITER, write)?;
-        }
-    }
-
-    buf.get(..write)
-}
-
-/// COBS-encodes `src` into `out`, including the trailing `0x00` delimiter.
+/// COBS-encodes `src` into `out`, including the trailing [`DELIMITER`].
 ///
 /// Returns the encoded frame as a slice of the front of `out`, ready to send.
 /// The output is at most [`max_encoded_len`]`(src.len())` bytes;
@@ -104,58 +63,101 @@ pub fn cobs_decode(buf: &mut [u8]) -> Option<&[u8]> {
 /// Returns `None` if `out` is too small. On `None`, `out` may have been
 /// partly written.
 pub fn cobs_encode<'a>(src: &[u8], out: &'a mut [u8]) -> Option<&'a [u8]> {
-    // Current index into out array
-    let mut curr_index: usize = 0;
-    // Out index holding the last encoding byte
-    let mut last_encoding_byte: usize;
+    // Start with a code byte
+    let (mut code_index, mut write) = start_block(0);
 
-    // Start with an encoding byte
-    (last_encoding_byte, curr_index) = add_encoding_byte(out, curr_index)?;
-
-    // Then, copy src into out, putting encoding byte at the beginning and after
-    // 254 consecutive non-encoding bytes
+    // Then, copy src into out, starting a new block at every delimiter byte
+    // and after 254 consecutive data bytes
     for &byte in src {
-        // 254 consecutive non-encoding bytes, need to add a zero
-        if curr_index - last_encoding_byte == usize::from(MAX_CODE) {
-            (last_encoding_byte, curr_index) =
-                update_last_encoding_and_add_encoding_byte(out, curr_index, last_encoding_byte)?;
+        // 254 consecutive data bytes, finish block
+        if write - code_index == usize::from(MAX_CODE) {
+            (code_index, write) = finish_block(out, write, code_index)?;
         }
 
         if byte == DELIMITER {
-            (last_encoding_byte, curr_index) =
-                update_last_encoding_and_add_encoding_byte(out, curr_index, last_encoding_byte)?;
+            (code_index, write) = finish_block(out, write, code_index)?;
         } else {
-            curr_index = copy_byte(out, byte, curr_index)?;
+            write = copy_byte(out, byte, write)?;
         }
     }
-    // Finally, append a zero and set the last encoding byte to point to end of packet
-    (_, curr_index) =
-        update_last_encoding_and_add_encoding_byte(out, curr_index, last_encoding_byte)?;
+    // Finally, finish the last block, and append DELIMITER
+    (code_index, _) = finish_block(out, write, code_index)?;
+    let len = copy_byte(out, DELIMITER, code_index)?;
 
-    out.get(..curr_index)
+    out.get(..len)
+}
+
+/// Decodes one COBS frame in place.
+///
+/// `buf` holds the frame *without* its trailing [`DELIMITER`]. The decoded
+/// data is written to the front of `buf` and returned as a slice of it.
+/// Decoding in place is safe because the output is always shorter than the
+/// input and is written behind the read position.
+///
+/// Returns `None` if the frame is corrupt: it is empty, has a zero code byte,
+/// or has a code byte pointing past the end of `buf`. Zeros among the data
+/// bytes are not checked for, because a receiver that splits on [`DELIMITER`]
+/// cannot produce them. On `None`, the contents of `buf` are unspecified.
+///
+/// `Some` only means the blocks line up, not that the data is intact.
+/// Checking that is the job of the frame's CRC.
+pub fn cobs_decode(buf: &mut [u8]) -> Option<&[u8]> {
+    // A valid encoding has at least one byte
+    if buf.is_empty() {
+        return None;
+    }
+
+    let mut read: usize = 0;
+    let mut write: usize = 0;
+
+    while read < buf.len() {
+        let code = *buf.get(read)?;
+        // Corrupt: Code byte cannot be the delimiter
+        if code == DELIMITER {
+            return None;
+        }
+
+        let block_len = usize::from(code);
+        let next_code_byte_index = read + block_len;
+
+        // Corrupt: Some bytes were dropped, code byte points past end
+        if next_code_byte_index > buf.len() {
+            return None;
+        }
+
+        buf.copy_within(read + 1..next_code_byte_index, write);
+        read = next_code_byte_index;
+        write += block_len - 1;
+
+        // A code below 0xFF means that a zero followed this block, unless it was the last one
+        if code != MAX_CODE && read < buf.len() {
+            write = copy_byte(buf, DELIMITER, write)?;
+        }
+    }
+
+    buf.get(..write)
 }
 
 /// Finishes the current block and starts a new one.
 ///
-/// Sets the code byte at `last_encoding_byte` to the distance to
-/// `curr_index`, then writes a placeholder code byte at `curr_index`.
+/// Sets the code byte at `code_index` to its distance from `write`, the index
+/// just past the block, then reserves `write` for the next code byte.
+///
 /// Returns `(index of the new code byte, next free index)`, or `None` if
-/// either index is out of bounds.
-fn update_last_encoding_and_add_encoding_byte(
-    out: &mut [u8],
-    curr_index: usize,
-    last_encoding_byte: usize,
-) -> Option<(usize, usize)> {
-    *out.get_mut(last_encoding_byte)? = (curr_index - last_encoding_byte) as u8;
-    add_encoding_byte(out, curr_index)
+/// `code_index` is out of bounds or the distance doesn't fit in a `u8`. The
+/// new indices are not bounds checked.
+fn finish_block(out: &mut [u8], write: usize, code_index: usize) -> Option<(usize, usize)> {
+    *out.get_mut(code_index)? = u8::try_from(write - code_index).ok()?;
+    Some(start_block(write))
 }
 
-/// Writes a placeholder code byte at `index`.
+/// Reserves `index` for a code byte, without writing anything: the value
+/// isn't known until [`finish_block`] fills it in.
 ///
-/// Returns `(index, index + 1)`: where the code byte is, and the next free
-/// index. Returns `None` if `index` is out of bounds.
-fn add_encoding_byte(out: &mut [u8], index: usize) -> Option<(usize, usize)> {
-    Some((index, copy_byte(out, DELIMITER, index)?))
+/// Returns `(index, index + 1)`: where the code byte goes, and the next free
+/// index. Always `Some`.
+fn start_block(index: usize) -> (usize, usize) {
+    (index, index + 1)
 }
 
 /// Writes `byte` at `index` and returns `index + 1`, or `None` if `index` is
@@ -181,8 +183,9 @@ mod tests {
             .to_vec()
     }
 
-    // Examples 1-10 below are the worked examples from the Wikipedia COBS
-    // article, with the trailing 00 delimiter included.
+    // After `empty_input`, the fixed-value tests up to
+    // `zero_one_byte_before_a_full_block` are the 11 worked examples from the
+    // Wikipedia COBS article, with the trailing 00 delimiter included.
 
     #[test]
     fn empty_input() {
@@ -281,8 +284,8 @@ mod tests {
 
     #[test]
     fn only_zero_in_output_is_the_trailing_delimiter() {
-        // Every byte value, several times over, so runs cross block
-        // boundaries at different offsets.
+        // Every byte value, four times over. The zeros are 256 apart, so each
+        // 255-byte run between them crosses one block boundary.
         let src: Vec<u8> = (0..1024).map(|i| (i % 256) as u8).collect();
         let encoded = encode(&src);
 
@@ -403,7 +406,7 @@ mod tests {
 
     #[test]
     fn decodes_short_known_frames() {
-        // The short Wikipedia examples again, delimiter removed.
+        // Empty data, then the short Wikipedia examples, delimiter removed.
         let cases: &[(&[u8], &[u8])] = &[
             (&[0x01], &[]),
             (&[0x01, 0x01], &[0x00]),
@@ -477,8 +480,8 @@ mod tests {
 
     #[test]
     fn round_trips_mixed_data() {
-        // Deterministic pseudo-random bytes with roughly 1 in 8 zeros, so
-        // blocks of all sizes show up, including some full ones.
+        // Deterministic pseudo-random bytes with roughly 1 in 8 zeros. Gives
+        // many short blocks of varying size, never a full one.
         let mut state: u32 = 0x1234_5678;
         let mut next = || {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -493,7 +496,7 @@ mod tests {
                 .collect();
             assert_round_trips(&src);
         }
-        // Long runs without zeros, cut by occasional ones.
+        // 599-byte runs without zeros: two full blocks, then a partial one.
         let src: Vec<u8> = (0..2048u32)
             .map(|i| if i % 600 == 0 { 0 } else { 0xAB })
             .collect();
