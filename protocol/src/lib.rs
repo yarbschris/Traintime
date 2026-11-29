@@ -7,8 +7,10 @@
 mod cobs;
 mod crc;
 
+pub mod accumulator;
 pub mod arrival;
 pub mod client_display;
 pub mod frame;
 
 pub use cobs::DELIMITER;
+pub use frame::MAX_FRAME_LEN;
