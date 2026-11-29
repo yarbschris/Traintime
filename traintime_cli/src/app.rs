@@ -262,7 +262,11 @@ impl App {
 
     fn scroll_board(&mut self, by: isize) {
         let max = self.board_max_scroll.get();
-        self.board_scroll = self.board_scroll.min(max).saturating_add_signed(by).min(max);
+        self.board_scroll = self
+            .board_scroll
+            .min(max)
+            .saturating_add_signed(by)
+            .min(max);
     }
 
     fn refilter(&mut self) {
@@ -458,7 +462,10 @@ pub mod fixtures {
             station("86 St (4, 5, 6)", &["4", "5", "6", "6X"]),
             station("Delancey St-Essex St", &["F", "J", "M", "Z"]),
             station("East Broadway", &["F"]),
-            station("Times Sq-42 St", &["1", "2", "3", "7", "GS", "N", "Q", "R", "W"]),
+            station(
+                "Times Sq-42 St",
+                &["1", "2", "3", "7", "GS", "N", "Q", "R", "W"],
+            ),
         ]);
         app.status = ServerStatus::NoStationSelected;
         app.refilter();
