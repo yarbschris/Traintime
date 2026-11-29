@@ -1,0 +1,10 @@
+# One Rust version for local builds and CI. CI fails on any clippy warning,
+# so an unpinned toolchain would let a new release's lints break a commit
+# that didn't change. Bump this on purpose, then fix what the new version
+# flags in the same commit.
+[toolchain]
+channel = "1.100"
+components = ["clippy", "rustfmt"]
+# The Pico 2 (RP2350), for building `protocol` without std.
+targets = ["thumbv8m.main-none-eabihf"]
+profile = "minimal"

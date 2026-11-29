@@ -18,12 +18,21 @@ jobs:
     - name: Install Protoc
       run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
     - uses: actions/checkout@v4
+    # Installs the version, components and targets in rust-toolchain.toml.
+    - name: Install Rust
+      run: rustup toolchain install
+    - name: Check formatting
+      run: cargo fmt --all --check
     - name: Build
       run: cargo build --verbose --locked
     - name: Clippy
-      run: cargo clippy --all-targets --locked
+      run: cargo clippy --all-targets --locked -- -D warnings
     - name: Run tests
       run: cargo test --verbose --locked
+    - name: Check docs
+      run: cargo doc --workspace --no-deps --locked
+      env:
+        RUSTDOCFLAGS: -D warnings
 
   # The protocol crate is shared with the Pico 2 firmware, so it must build
   # without std. A host build doesn't prove that: a dependency with its std
@@ -34,7 +43,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
-    - name: Install RP2350 target
-      run: rustup target add thumbv8m.main-none-eabihf
+    # rust-toolchain.toml lists the RP2350 target, so this installs it too.
+    - name: Install Rust
+      run: rustup toolchain install
     - name: Build protocol for RP2350
       run: cargo build -p protocol --target thumbv8m.main-none-eabihf --verbose --locked
