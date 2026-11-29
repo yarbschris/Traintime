@@ -161,10 +161,7 @@ fn badge(system: Sys, route: &str, wide: bool) -> Vec<Span<'static>> {
         Span::styled("▐", Style::new().fg(color)),
         Span::styled(
             label,
-            Style::new()
-                .fg(text)
-                .bg(color)
-                .add_modifier(Modifier::BOLD),
+            Style::new().fg(text).bg(color).add_modifier(Modifier::BOLD),
         ),
         Span::styled("▌", Style::new().fg(color)),
     ]
@@ -215,10 +212,7 @@ fn delay_text(delay: Option<i32>) -> Option<(String, u32)> {
 
 pub fn draw(f: &mut Frame, app: &App) {
     let area = f.area();
-    f.render_widget(
-        Block::new().style(Style::new().bg(c(BG)).fg(c(TEXT))),
-        area,
-    );
+    f.render_widget(Block::new().style(Style::new().bg(c(BG)).fg(c(TEXT))), area);
     if area.width < 34 || area.height < 9 {
         let msg = Paragraph::new("traintime needs a larger window")
             .style(fg(DIM))
@@ -318,7 +312,12 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(left, area);
 
     let hints: &[(&str, &str)] = match app.screen {
-        Screen::Systems => &[("↑↓", "move"), ("⏎", "select"), ("l", "logs"), ("q", "quit")],
+        Screen::Systems => &[
+            ("↑↓", "move"),
+            ("⏎", "select"),
+            ("l", "logs"),
+            ("q", "quit"),
+        ],
         Screen::Stations => &[
             ("type", "filter"),
             ("↑↓", "move"),
@@ -693,7 +692,14 @@ fn draw_board(f: &mut Frame, app: &App, area: Rect) {
     }
     if app.stations.is_none() {
         let title = format!("Loading the {} schedule", info.name);
-        return draw_notice(f, content, spinner(app), DIM, &title, "Arrivals follow once it lands");
+        return draw_notice(
+            f,
+            content,
+            spinner(app),
+            DIM,
+            &title,
+            "Arrivals follow once it lands",
+        );
     }
     if app.awaiting {
         return draw_notice(
@@ -736,9 +742,11 @@ fn draw_board(f: &mut Frame, app: &App, area: Rect) {
         };
         return draw_hero(f, info.sys, &app.arrivals, only);
     }
-    let [hero_area, list_area] =
-        Layout::vertical([Constraint::Length(if hero { 9 } else { 0 }), Constraint::Min(0)])
-            .areas(content);
+    let [hero_area, list_area] = Layout::vertical([
+        Constraint::Length(if hero { 9 } else { 0 }),
+        Constraint::Min(0),
+    ])
+    .areas(content);
     if hero {
         draw_hero(f, info.sys, &app.arrivals, hero_area);
         draw_arrivals(f, app, info.sys, &app.arrivals[1..], "Following", list_area);
@@ -877,7 +885,11 @@ fn draw_arrivals(
     let avail = (inner.height as usize).saturating_sub(1);
 
     // Blank lines between rows when everything fits that way
-    let spacing = if arrivals.len() * 2 <= avail + 1 { 2 } else { 1 };
+    let spacing = if arrivals.len() * 2 <= avail + 1 {
+        2
+    } else {
+        1
+    };
     let visible = if spacing == 2 {
         arrivals.len()
     } else {

@@ -82,8 +82,8 @@ async fn main() -> ExitCode {
         }
     };
 
-    let truecolor = std::env::var("COLORTERM")
-        .is_ok_and(|v| v.contains("truecolor") || v.contains("24bit"));
+    let truecolor =
+        std::env::var("COLORTERM").is_ok_and(|v| v.contains("truecolor") || v.contains("24bit"));
     ui::set_truecolor(truecolor);
     logger::init();
 
@@ -108,7 +108,9 @@ async fn main() -> ExitCode {
 }
 
 type Channels = (
-    tokio::sync::watch::Receiver<std::sync::Arc<[traintime_server::types::traintime_packet::TraintimePacket]>>,
+    tokio::sync::watch::Receiver<
+        std::sync::Arc<[traintime_server::types::traintime_packet::TraintimePacket]>,
+    >,
     tokio::sync::watch::Sender<Option<Selection>>,
     tokio::sync::watch::Receiver<traintime_server::types::status::ServerStatus>,
     tokio::sync::watch::Receiver<Option<traintime_server::types::static_data::StaticData>>,
