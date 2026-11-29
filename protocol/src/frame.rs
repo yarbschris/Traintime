@@ -5,7 +5,7 @@
 //! ```text
 //! unencoded:  [version: 1 byte][postcard(ClientDisplay)][CRC-32: 4 bytes, little-endian]
 //! frame:      COBS(unencoded)
-//! on wire:    frame, then the 00 delimiter
+//! on wire:    00, frame, 00
 //! ```
 //!
 //! - **Version:** [`VERSION_BYTE`], so a receiver can drop frames in a format
@@ -15,8 +15,12 @@
 //!   version means a damaged version byte reads as corruption, not as a newer
 //!   sender.
 //! - **COBS:** removes every `00` from the bytes above, so the
-//!   [`DELIMITER`](crate::DELIMITER) marks the end of a frame and nothing
+//!   [`DELIMITER`] marks the edges of frames and nothing
 //!   else.
+//! - **Delimiters:** one after the frame, and one before it. The leading one
+//!   flushes any noise the line picked up while idle, which would otherwise
+//!   join the front of the frame and ruin it. To a receiver it ends an empty
+//!   frame, which it skips.
 //!
 //! For example, [`ClientDisplay::WaitingForSelection`] (variant `00`):
 //!
@@ -25,32 +29,37 @@
 //!                ^^ ^^ ^^^^^^^^^^^ CRC 0x58C223BE
 //!                |  payload
 //!                version
-//! on wire:    02 01 05 BE 23 C2 58 00
-//!             ^^    ^^             ^^ delimiter
-//!             COBS code bytes
+//! on wire: 00 02 01 05 BE 23 C2 58 00
+//!          ^^ ^^    ^^             ^^ trailing delimiter
+//!          |  COBS code bytes
+//!          leading delimiter
 //! ```
 //!
-//! A receiver collects bytes up to the delimiter, then [`decode`] undoes the
+//! A receiver collects the bytes between two delimiters, then [`decode`] undoes the
 //! layers in reverse: COBS, CRC check, version check, `postcard`. A frame that
 //! fails any step is dropped whole. Nothing is resent, because every frame is the whole
 //! screen: the next good one replaces whatever was lost.
 //!
-//! The largest frame is [`MAX_BYTES_ON_WIRE`] bytes, 58.6 ms at 115200 baud.
+//! The largest frame is [`MAX_BYTES_ON_WIRE`] bytes, 58.7 ms at 115200 baud.
 
 use crate::{
+    DELIMITER,
     client_display::{CLIENT_DISPLAY_MAX_ENCODED_LEN, ClientDisplay},
-    cobs::{cobs_decode, cobs_encode, max_encoded_len},
+    cobs::{DELIMITER_LEN, cobs_decode, cobs_encode, max_encoded_len},
     crc::{CRC_LEN, crc32},
 };
 
 const VERSION_LEN: usize = 1;
 
 const UNENCODED_MAX_LEN: usize = VERSION_LEN + CLIENT_DISPLAY_MAX_ENCODED_LEN + CRC_LEN;
-/// Maximum number of bytes on wire: a COBS-encoded `[Version][ClientDisplay][CRC]`
-/// frame plus its `00` delimiter
-pub const MAX_BYTES_ON_WIRE: usize = max_encoded_len(UNENCODED_MAX_LEN);
-/// Maximum length of a frame of `[Version][ClientDisplay][CRC]`, excludes `00` delimiter
-pub const MAX_FRAME_LEN: usize = MAX_BYTES_ON_WIRE - 1;
+/// The most bytes one frame takes on the wire: a frame of [`MAX_FRAME_LEN`]
+/// bytes with a [`DELIMITER`] on each side. [`encode`]'s output buffer is this
+/// size.
+pub const MAX_BYTES_ON_WIRE: usize = DELIMITER_LEN + max_encoded_len(UNENCODED_MAX_LEN);
+/// The longest a frame can be between its two delimiters: COBS-encoded
+/// `[version][ClientDisplay][CRC]`, without either [`DELIMITER`]. A receiver
+/// needs a buffer this size; anything longer can't be a valid frame.
+pub const MAX_FRAME_LEN: usize = MAX_BYTES_ON_WIRE - (2 * DELIMITER_LEN);
 /// First byte of a frame before COBS, encodes the frame version. Frames with unrecognized version
 /// are dropped. Bumped on breaking changes.
 pub const VERSION_BYTE: u8 = 1;
@@ -67,8 +76,8 @@ const _: () = assert!(
 
 /// Encodes `client_display` as one frame, ready to send.
 ///
-/// Returns the bytes to put on the wire: a slice of the front of `out`, ending
-/// with the [`DELIMITER`](crate::DELIMITER). See the [module docs](self) for
+/// Returns the bytes to put on the wire: a slice of the front of `out` that
+/// starts and ends with the [`DELIMITER`]. See the [module docs](self) for
 /// the layout.
 ///
 /// `out` is sized for the largest possible frame, so any display fits. Its
@@ -91,7 +100,7 @@ const _: () = assert!(
 /// let mut out = [0u8; MAX_BYTES_ON_WIRE];
 /// let on_wire = frame::encode(&ClientDisplay::WaitingForSelection, &mut out)?;
 ///
-/// assert_eq!(on_wire, [0x02, 0x01, 0x05, 0xBE, 0x23, 0xC2, 0x58, 0x00]);
+/// assert_eq!(on_wire, [0x00, 0x02, 0x01, 0x05, 0xBE, 0x23, 0xC2, 0x58, 0x00]);
 /// # Ok::<(), frame::EncodeError>(())
 /// ```
 pub fn encode<'a>(
@@ -104,8 +113,8 @@ pub fn encode<'a>(
     // Running written length of scratch buffer
     let mut filled: usize = 0;
 
-    // Write version byte to scratch and increment `filled` by `VERSION_LEN`
-    scratch[0] = VERSION_BYTE;
+    // Write version byte
+    scratch[filled] = VERSION_BYTE;
     filled += VERSION_LEN;
 
     // Write serialized `client_display` to scratch buffer, take the len() of returned slice,
@@ -130,15 +139,24 @@ pub fn encode<'a>(
         .copy_from_slice(&crc_bytes);
     filled += CRC_LEN;
 
-    // COBS encode should never fail when UNENCODED_MAX_LEN and MAX_BYTES_ON_WIRE are calculated correctly
-    let encoded = cobs_encode(&scratch[..filled], out).ok_or(EncodeError::IncorrectConstants)?;
+    let (delimiter, rest) = out
+        .split_first_mut()
+        .ok_or(EncodeError::IncorrectConstants)?;
 
-    Ok(encoded)
+    *delimiter = DELIMITER;
+
+    // COBS encode should never fail when UNENCODED_MAX_LEN and MAX_BYTES_ON_WIRE are calculated correctly
+    let encoded_len = cobs_encode(&scratch[..filled], rest)
+        .ok_or(EncodeError::IncorrectConstants)?
+        .len();
+
+    out.get(..encoded_len + DELIMITER_LEN)
+        .ok_or(EncodeError::IncorrectConstants)
 }
 
 /// Decodes one frame back into the [`ClientDisplay`] it carries.
 ///
-/// `buf` holds one frame *without* its [`DELIMITER`](crate::DELIMITER): the
+/// `buf` holds one frame *without* its [`DELIMITER`]: the
 /// bytes between two delimiters on the wire. Decoding happens in place, so
 /// `buf` is overwritten and its contents afterwards are unspecified, whether
 /// or not decoding succeeds. The returned display owns its data, so the
@@ -201,7 +219,7 @@ pub fn decode(buf: &mut [u8]) -> Result<ClientDisplay, DecodeError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncodeError {
     /// This error will only occur when an incorrectly defined constant, such as
-    /// [MAX_BYTES_ON_WIRE], `UNENCODED_MAX_LEN`, [MAX_FRAME_LEN], `VERSION_LEN`,
+    /// [`MAX_BYTES_ON_WIRE`], `UNENCODED_MAX_LEN`, [`MAX_FRAME_LEN`], `VERSION_LEN`,
     /// or `CRC_LEN`, causes the frame encoder to fail because a frame buffer is too small
     IncorrectConstants,
 }
@@ -326,6 +344,7 @@ mod tests {
     fn waiting_for_selection_encodes_to_known_bytes() {
         #[rustfmt::skip]
         let expected = [
+            0x00,                   // leading delimiter
             0x02,                   // code byte
             0x01,                   // version
             0x05,                   // code byte, standing in for variant 0x00
@@ -340,6 +359,7 @@ mod tests {
     fn loading_encodes_to_known_bytes() {
         #[rustfmt::skip]
         let expected = [
+            0x00,                   // leading delimiter
             0x07,                   // code byte
             0x01,                   // version
             0x01,                   // variant: Loading
@@ -357,6 +377,7 @@ mod tests {
 
         #[rustfmt::skip]
         let expected = [
+            0x00,                   // leading delimiter
             0x1B,                   // code byte
             0x01,                   // version
             0x04,                   // variant: Arrivals
@@ -383,6 +404,7 @@ mod tests {
 
         #[rustfmt::skip]
         let expected = [
+            0x00,                   // leading delimiter
             0x17,                   // code byte
             0x01,                   // version
             0x04,                   // variant: Arrivals
@@ -413,13 +435,15 @@ mod tests {
         // Receivers size their buffers on these, so a change should be
         // deliberate.
         assert_eq!(MAX_FRAME_LEN, 674);
-        assert_eq!(MAX_BYTES_ON_WIRE, 675);
+        assert_eq!(MAX_BYTES_ON_WIRE, 676);
     }
 
     #[test]
-    fn every_frame_is_version_payload_crc_under_cobs() {
+    fn every_frame_is_version_payload_crc_under_cobs_between_delimiters() {
         for display in displays() {
             let mut frame = encode_to_vec(&display);
+            assert_eq!(frame.first(), Some(&DELIMITER), "{display:?}");
+            frame.remove(0);
             assert_eq!(frame.pop(), Some(DELIMITER), "{display:?}");
             assert!(!frame.contains(&DELIMITER), "{display:?}");
 
@@ -477,14 +501,20 @@ mod tests {
         cobs_frame(&with_valid_crc(version_and_payload))
     }
 
+    /// `display`'s frame with both delimiters stripped, as the receiver
+    /// hands it to `decode`.
     fn encoded_frame(display: &ClientDisplay) -> Vec<u8> {
         let on_wire = encode_to_vec(display);
-        on_wire.strip_suffix(&[DELIMITER]).unwrap().to_vec()
+        on_wire
+            .strip_prefix(&[DELIMITER])
+            .and_then(|frame| frame.strip_suffix(&[DELIMITER]))
+            .unwrap()
+            .to_vec()
     }
 
     #[test]
     fn decodes_known_bytes() {
-        // Same golden frames as the encode tests, without the delimiter, so
+        // Same golden frames as the encode tests, without the delimiters, so
         // decode is checked against fixed bytes and not only against encode.
         assert_eq!(
             decode_copy(&[0x02, 0x01, 0x05, 0xBE, 0x23, 0xC2, 0x58]),

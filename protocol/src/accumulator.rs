@@ -22,7 +22,7 @@
 //! let mut shown = None;
 //!
 //! // One read: a whole WaitingForSelection frame, then the start of the next
-//! let chunk = [0x02, 0x01, 0x05, 0xBE, 0x23, 0xC2, 0x58, 0x00, 0x07, 0x01];
+//! let chunk = [0x00, 0x02, 0x01, 0x05, 0xBE, 0x23, 0xC2, 0x58, 0x00, 0x00, 0x07];
 //!
 //! let mut rest = &chunk[..];
 //! loop {
@@ -38,7 +38,8 @@
 //! }
 //!
 //! assert_eq!(shown, Some(ClientDisplay::WaitingForSelection));
-//! // The next frame's first two bytes wait in `acc` for the next read.
+//! // The next frame's code byte waits in `acc` for the next read.
+//! // (Its leading delimiter ended an empty frame, which was skipped.)
 //! ```
 
 use crate::{
@@ -205,9 +206,21 @@ mod tests {
     }
 
     /// Chunk sizes every stream is fed in: one byte at a time, odd sizes that
-    /// split frames in different places, sizes around a full frame, and the
-    /// whole stream at once.
-    const CHUNK_SIZES: [usize; 10] = [1, 2, 3, 7, 64, 255, 673, 674, 675, usize::MAX];
+    /// split frames in different places, sizes around a full frame with and
+    /// without its delimiters, and the whole stream at once.
+    const CHUNK_SIZES: [usize; 11] = [
+        1,
+        2,
+        3,
+        7,
+        64,
+        255,
+        MAX_FRAME_LEN - 1,
+        MAX_FRAME_LEN,
+        MAX_BYTES_ON_WIRE - 1,
+        MAX_BYTES_ON_WIRE,
+        usize::MAX,
+    ];
 
     /// Feeds each chunk to `acc`, calling `feed` again on whatever it hands
     /// back until the chunk is used up, the way the firmware's read loop will.
@@ -266,6 +279,13 @@ mod tests {
     fn encode_to_vec(display: &ClientDisplay) -> Vec<u8> {
         let mut out = [0u8; MAX_BYTES_ON_WIRE];
         frame::encode(display, &mut out).unwrap().to_vec()
+    }
+
+    /// `display` on the wire without its leading delimiter, so it can be glued
+    /// onto other bytes.
+    fn without_leading_delimiter(display: &ClientDisplay) -> Vec<u8> {
+        let on_wire = encode_to_vec(display);
+        on_wire.strip_prefix(&[DELIMITER]).unwrap().to_vec()
     }
 
     fn stream(displays: &[ClientDisplay]) -> Vec<u8> {
@@ -383,7 +403,7 @@ mod tests {
     #[test]
     fn a_frame_of_exactly_max_frame_len_fits() {
         let bytes = encode_to_vec(&worst_case());
-        assert_eq!(bytes.len() - 1, MAX_FRAME_LEN);
+        assert_eq!(bytes.len() - 2, MAX_FRAME_LEN, "frame without delimiters");
 
         assert_events(&bytes, &frames(vec![worst_case()]));
     }
@@ -393,7 +413,7 @@ mod tests {
     #[test]
     fn a_corrupt_frame_is_rejected_and_the_next_one_decodes() {
         let mut bytes = encode_to_vec(&ClientDisplay::Loading);
-        bytes[3] ^= 0x01; // a CRC byte, 0x28 to 0x29: still not a delimiter
+        bytes[4] ^= 0x01; // a CRC byte, 0x28 to 0x29: still not a delimiter
         bytes.extend(encode_to_vec(&pelham()));
 
         assert_events(
@@ -409,7 +429,7 @@ mod tests {
     fn joining_mid_frame_rejects_the_partial_frame_and_syncs_on_the_next() {
         // The Pico boots, or the cable is plugged in, partway through a frame.
         let loading = encode_to_vec(&ClientDisplay::Loading);
-        let mut bytes = loading[3..].to_vec();
+        let mut bytes = loading[4..].to_vec();
         bytes.extend(stream(&[pelham(), ClientDisplay::Loading]));
 
         assert_events(
@@ -437,17 +457,6 @@ mod tests {
     fn only_delimiters_report_nothing() {
         // An idle line.
         assert_events(&[DELIMITER; 10], &[]);
-    }
-
-    #[test]
-    fn a_delimiter_before_every_frame_is_skipped() {
-        // A sender may start each frame with a delimiter to force a resync.
-        let bytes: Vec<u8> = displays()
-            .iter()
-            .flat_map(|display| [vec![DELIMITER], encode_to_vec(display)].concat())
-            .collect();
-
-        assert_events(&bytes, &frames(displays()));
     }
 
     #[test]
@@ -503,7 +512,7 @@ mod tests {
         // that didn't fit and one that drops it.
         for extra in 0..3 {
             let mut bytes = vec![0x01; MAX_FRAME_LEN + extra];
-            bytes.extend(encode_to_vec(&ClientDisplay::Loading));
+            bytes.extend(without_leading_delimiter(&ClientDisplay::Loading));
             bytes.extend(encode_to_vec(&pelham()));
 
             assert_events(&bytes, &[Event::Overflow, Event::Frame(pelham())]);
@@ -513,7 +522,7 @@ mod tests {
     #[test]
     fn an_oversized_frame_many_times_the_buffer_is_reported_once() {
         let mut bytes = vec![0x01; 5 * MAX_FRAME_LEN + 3];
-        bytes.extend(encode_to_vec(&ClientDisplay::Loading));
+        bytes.extend(without_leading_delimiter(&ClientDisplay::Loading));
         bytes.extend(encode_to_vec(&pelham()));
 
         assert_events(&bytes, &[Event::Overflow, Event::Frame(pelham())]);

@@ -25,13 +25,19 @@
 //! (rounded up), plus the delimiter. [`cobs_encode`] writes the delimiter;
 //! [`cobs_decode`] expects the receiver to have stripped it.
 
-/// Marks the end of a frame on the wire. The COBS encoder removes this byte
+/// Marks the edges of frames on the wire. The COBS encoder removes this byte
 /// from the data and the decoder puts it back.
+///
+/// COBS itself only needs one after each frame. The frame layer also sends one
+/// before each frame, so noise picked up while the line was idle ends up in
+/// its own frame, which receivers drop, instead of the front of the next.
 ///
 /// Receivers should split on this constant, but it isn't configurable: code
 /// bytes take every value from 1 to 255, so any other delimiter would collide
 /// with them.
 pub const DELIMITER: u8 = 0;
+/// Bytes one [`DELIMITER`] takes on the wire.
+pub const DELIMITER_LEN: usize = core::mem::size_of::<u8>();
 
 /// The largest code byte: a full block with no zero after it.
 const MAX_CODE: u8 = 0xFF;
@@ -51,7 +57,7 @@ pub const fn max_encoded_len(n: usize) -> usize {
     } else {
         n.div_ceil(MAX_BLOCK_DATA_LEN)
     };
-    n + code_bytes + 1
+    n + code_bytes + DELIMITER_LEN
 }
 
 /// COBS-encodes `src` into `out`, including the trailing [`DELIMITER`].
