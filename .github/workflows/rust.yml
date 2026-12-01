@@ -34,10 +34,8 @@ jobs:
       env:
         RUSTDOCFLAGS: -D warnings
 
-  # The protocol crate is shared with the Pico 2 firmware, so it must build
-  # without std. A host build doesn't prove that: a dependency with its std
-  # feature on still compiles there. Building for the RP2350's target does.
-  protocol-no-std:
+  # The RP2350 firmware and dependencies must build with no_std
+  rp2350-no-std:
 
     runs-on: ubuntu-latest
 
@@ -46,5 +44,5 @@ jobs:
     # rust-toolchain.toml lists the RP2350 target, so this installs it too.
     - name: Install Rust
       run: rustup toolchain install
-    - name: Build protocol for RP2350
-      run: cargo build -p protocol --target thumbv8m.main-none-eabihf --verbose --locked
+    - name: Build no_std crates for RP2350
+      run: cargo build -p protocol -p layout --target thumbv8m.main-none-eabihf --verbose --locked
