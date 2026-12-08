@@ -29,7 +29,7 @@ pub const ARRIVAL_MAX_ENCODED_LEN: usize =
     (1 + MAX_ROUTE_ID_LEN)
     // headsign: 1-byte length prefix + bytes
     + (1 + MAX_HEADSIGN_LEN)
-    // minutes: u16 varint, worst case 3 bytes
+    // seconds: u16 varint, worst case 3 bytes
     + 3
     // delay: Some tag + zigzag i16 varint, worst case 3 bytes
     + (1 + 3);
@@ -42,7 +42,7 @@ pub const ARRIVAL_MAX_ENCODED_LEN: usize =
 pub struct Arrival {
     route_id: String<MAX_ROUTE_ID_LEN>,
     headsign: String<MAX_HEADSIGN_LEN>,
-    minutes: u16,
+    seconds: u16,
     delay: Option<i16>,
 }
 
@@ -53,7 +53,7 @@ impl Arrival {
     /// character boundary, so it may come out shorter than the limit. A route
     /// ID is never truncated, because a shortened ID is a different route.
     ///
-    /// `minutes` and `delay` are taken as given: converting and saturating
+    /// `seconds` and `delay` are taken as given: converting and saturating
     /// from the server's wider types is the caller's job.
     ///
     /// # Errors
@@ -63,7 +63,7 @@ impl Arrival {
     pub fn new(
         route_id: &str,
         headsign: &str,
-        minutes: u16,
+        seconds: u16,
         delay: Option<i16>,
     ) -> Result<Self, ArrivalError> {
         // Return ArrivalError on route_id capacity error
@@ -85,7 +85,7 @@ impl Arrival {
         Ok(Arrival {
             route_id: route_id_string,
             headsign: headsign_string,
-            minutes,
+            seconds,
             delay,
         })
     }
@@ -108,12 +108,12 @@ impl Arrival {
         &self.headsign
     }
 
-    /// Whole minutes until arrival, rounded down, counted from the realtime
+    /// Whole seconds until arrival, rounded down, counted from the realtime
     /// feed's timestamp (not from when the frame was sent: the feed can
     /// already be tens of seconds old by then). The sender saturates at
     /// `u16::MAX`.
-    pub fn minutes(&self) -> u16 {
-        self.minutes
+    pub fn seconds(&self) -> u16 {
+        self.seconds
     }
 
     /// The feed's reported delay, in seconds.
@@ -268,7 +268,7 @@ mod tests {
             b'P', b'e', b'l', b'h', b'a', b'm', b' ',
             b'B', b'a', b'y', b' ',
             b'P', b'a', b'r', b'k',
-            0x04,                               // minutes: 4
+            0x04,                               // seconds: 4
             0x01, 0xB3, 0x01,                   // delay: Some, zigzag(-90) = 179
         ];
 

@@ -13,7 +13,7 @@ use ratatui::widgets::{
 use traintime_server::config::SupportedTransitSystem as Sys;
 use traintime_server::types::status::ServerStatus;
 
-use crate::app::{App, Arrival, REFRESH_SECS, SYSTEMS, Screen};
+use crate::app::{App, Arrival, REFRESH_SECS, SYSTEMS, Screen, unix_now};
 use crate::{logger, routes};
 
 // ---- palette ---------------------------------------------------------------
@@ -190,7 +190,7 @@ fn badge_row(system: Sys, route_ids: &[String], max_width: usize) -> Vec<Span<'s
     spans
 }
 
-fn urgency(mins: i64) -> u32 {
+fn urgency(mins: u64) -> u32 {
     match mins {
         ..=1 => GREEN,
         2..=5 => ACCENT,
@@ -711,7 +711,11 @@ fn draw_board(f: &mut Frame, app: &App, area: Rect) {
             "Waiting for the realtime feed",
         );
     }
-    if app.arrivals.is_empty() {
+    // One clock reading per frame, so every row counts down from the same instant.
+    // Sorted by arrival time, so the trains that already left are a prefix to skip.
+    let now = unix_now();
+    let upcoming = &app.arrivals[app.arrivals.partition_point(|a| a.arrival_time < now)..];
+    if upcoming.is_empty() {
         return if app.status == ServerStatus::FetchFailed {
             draw_notice(
                 f,
@@ -734,13 +738,13 @@ fn draw_board(f: &mut Frame, app: &App, area: Rect) {
     }
 
     let hero = content.height >= 17 && content.width >= 56;
-    if hero && app.arrivals.len() == 1 {
+    if hero && upcoming.len() == 1 {
         app.board_max_scroll.set(0);
         let only = Rect {
             height: 9,
             ..content
         };
-        return draw_hero(f, info.sys, &app.arrivals, only);
+        return draw_hero(f, info.sys, upcoming, now, only);
     }
     let [hero_area, list_area] = Layout::vertical([
         Constraint::Length(if hero { 9 } else { 0 }),
@@ -748,10 +752,11 @@ fn draw_board(f: &mut Frame, app: &App, area: Rect) {
     ])
     .areas(content);
     if hero {
-        draw_hero(f, info.sys, &app.arrivals, hero_area);
-        draw_arrivals(f, app, info.sys, &app.arrivals[1..], "Following", list_area);
+        draw_hero(f, info.sys, upcoming, now, hero_area);
+        let following = upcoming.get(1..).unwrap_or_default();
+        draw_arrivals(f, app, info.sys, following, now, "Following", list_area);
     } else {
-        draw_arrivals(f, app, info.sys, &app.arrivals, "Arrivals", list_area);
+        draw_arrivals(f, app, info.sys, upcoming, now, "Arrivals", list_area);
     }
 }
 
@@ -791,11 +796,12 @@ fn big_text(text: &str) -> [String; 5] {
     rows
 }
 
-fn draw_hero(f: &mut Frame, system: Sys, arrivals: &[Arrival], area: Rect) {
+fn draw_hero(f: &mut Frame, system: Sys, arrivals: &[Arrival], now: u64, area: Rect) {
     let Some(next) = arrivals.first() else {
         return;
     };
-    let color = urgency(next.mins);
+    let mins = next.mins_until(now);
+    let color = urgency(mins);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(fg(BORDER))
@@ -804,14 +810,14 @@ fn draw_hero(f: &mut Frame, system: Sys, arrivals: &[Arrival], area: Rect) {
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let countdown = if next.mins <= 0 {
+    let countdown = if mins == 0 {
         "NOW".to_string()
     } else {
-        next.mins.min(999).to_string()
+        mins.min(999).to_string()
     };
     let big = big_text(&countdown);
     let big_width = Line::raw(big[0].as_str()).width() as u16;
-    let unit_width: u16 = if next.mins <= 0 { 0 } else { 4 };
+    let unit_width: u16 = if mins == 0 { 0 } else { 4 };
     for (i, line) in big.iter().enumerate() {
         f.render_widget(
             Line::from(Span::styled(line.clone(), fg(color))),
@@ -858,7 +864,7 @@ fn draw_hero(f: &mut Frame, system: Sys, arrivals: &[Arrival], area: Rect) {
         .iter()
         .filter(|a| a.route == next.route && a.headsign == next.headsign)
         .take(3)
-        .map(|a| a.mins.to_string())
+        .map(|a| a.mins_until(now).to_string())
         .collect();
     if !same_train.is_empty() {
         let then = format!("then {} min", same_train.join(" · "));
@@ -874,6 +880,7 @@ fn draw_arrivals(
     app: &App,
     system: Sys,
     arrivals: &[Arrival],
+    now: u64,
     title: &str,
     area: Rect,
 ) {
@@ -938,11 +945,12 @@ fn draw_arrivals(
         if line_area.height == 0 {
             break;
         }
-        let color = urgency(arrival.mins);
-        let eta = if arrival.mins <= 0 {
+        let mins = arrival.mins_until(now);
+        let color = urgency(mins);
+        let eta = if mins == 0 {
             Span::styled("now", bold(color))
         } else {
-            Span::styled(format!("{} min", arrival.mins), bold(color))
+            Span::styled(format!("{mins} min"), bold(color))
         };
         let mut right = Vec::new();
         if show_delay && let Some((delay, delay_color)) = delay_text(arrival.delay) {
@@ -1069,6 +1077,20 @@ mod tests {
 
         app.status = ServerStatus::UnknownStation("Nowhere".to_string());
         assert!(render(&app, 80, 24).contains("Unknown station"));
+    }
+
+    #[test]
+    fn board_skips_trains_that_left_since_the_poll() {
+        let mut app = board();
+        let mut departed = arrival("A", "Far Rockaway-Mott Av", 0, None);
+        departed.arrival_time = unix_now() - 60;
+        app.arrivals.insert(0, departed);
+        let out = render(&app, 100, 40);
+        assert!(!out.contains("Far Rockaway"));
+        assert!(out.contains("Coney Island"));
+
+        app.arrivals.truncate(1);
+        assert!(render(&app, 80, 24).contains("No upcoming trains"));
     }
 
     #[test]
