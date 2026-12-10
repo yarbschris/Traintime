@@ -169,7 +169,7 @@ fn packets_for_tick(
         })
         .flatten()
         .collect();
-    packets.sort_by_key(|packet| packet.mins_until_arrival);
+    packets.sort_by_key(|packet| packet.arrival_time);
     Some(packets)
 }
 
@@ -326,8 +326,8 @@ mod tests {
         )
         .expect("tick should not be skipped");
 
-        let minutes: Vec<i64> = packets.iter().map(|p| p.mins_until_arrival).collect();
-        assert_eq!(minutes, [5, 15]);
+        let arrival_times: Vec<u64> = packets.iter().map(|p| p.arrival_time).collect();
+        assert_eq!(arrival_times, [NOW + 300, NOW + 900]);
     }
 
     #[test]

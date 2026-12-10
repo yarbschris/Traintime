@@ -85,16 +85,21 @@ fn packets_at(
         .collect()
 }
 
-// (route, headsign) -> sorted minutes until arrival
+// (route, headsign) -> sorted whole minutes from the recording's timestamp to each arrival.
+// Minutes keep the expected tables readable; packets carry the absolute arrival time.
 fn arrivals_by_route_and_headsign(
     packets: &[TraintimePacket],
-) -> BTreeMap<(String, String), Vec<i64>> {
-    let mut arrivals: BTreeMap<(String, String), Vec<i64>> = BTreeMap::new();
+) -> BTreeMap<(String, String), Vec<u64>> {
+    let mut arrivals: BTreeMap<(String, String), Vec<u64>> = BTreeMap::new();
     for packet in packets {
+        let secs_until = packet
+            .arrival_time
+            .checked_sub(FEED_TIMESTAMP)
+            .expect("departed trains should be filtered out");
         arrivals
             .entry((packet.route_id.0.clone(), packet.trip_headsign.0.clone()))
             .or_default()
-            .push(packet.mins_until_arrival);
+            .push(secs_until / 60);
     }
     for minutes in arrivals.values_mut() {
         minutes.sort();
@@ -235,7 +240,7 @@ fn packets_are_built_for_every_platform_of_the_station() {
     let packets = packets_at(&message, &static_data(), GRAND_CENTRAL);
     let arrivals = arrivals_by_route_and_headsign(&packets);
 
-    let expected: [(&str, &str, &[i64]); 15] = [
+    let expected: [(&str, &str, &[u64]); 15] = [
         // 631N / 631S
         ("4", "149 St-Hostos", &[21]),
         (
@@ -283,7 +288,7 @@ fn packets_are_built_for_every_platform_of_the_station() {
             &[0, 3, 6, 10, 13, 17, 20, 24, 28, 32],
         ),
     ];
-    let expected: BTreeMap<(String, String), Vec<i64>> = expected
+    let expected: BTreeMap<(String, String), Vec<u64>> = expected
         .into_iter()
         .map(|(route_id, headsign, minutes)| {
             (
