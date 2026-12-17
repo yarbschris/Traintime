@@ -100,6 +100,60 @@ impl<const ROWS: usize, const COLS: usize> Screen<ROWS, COLS> {
     pub fn cells(&self) -> &[[Cell; COLS]; ROWS] {
         &self.cells
     }
+
+    /// Whether `message`, one string per row, shows on this grid exactly as
+    /// written: at most `ROWS` lines, each at most `COLS` characters, all
+    /// printable ASCII (`' '` to `'~'`, the same rule as `protocol`).
+    ///
+    /// Takes no screen because the answer depends only on the grid size, so
+    /// it can run in a `const` block: put a fixed message in one inside a
+    /// function generic over the grid, and a firmware whose grid is too
+    /// small for it fails to build instead of showing cut-off text.
+    ///
+    /// ```
+    /// use layout::screen::Screen;
+    ///
+    /// const { assert!(Screen::<3, 10>::fits(&["NO DATA", "CHECK", "SERVER"])) };
+    /// assert!(!Screen::<3, 10>::fits(&["NETWORK ERROR"]));
+    /// ```
+    pub const fn fits(message: &[&str]) -> bool {
+        if message.len() > ROWS {
+            return false;
+        }
+
+        let mut i: usize = 0;
+        while i < message.len() {
+            let line = message[i];
+            if !is_printable_ascii(line) {
+                return false;
+            }
+
+            if line.len() > COLS {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
+/// Whether every byte of `line` is printable ASCII, 0x20 to 0x7E.
+///
+/// The same rule as `protocol::arrival::validate_printable_ascii`: change
+/// both together. Kept separate because that one isn't `const` and returns
+/// the offending character. Checking bytes is enough: every byte of a
+/// non-ASCII character is 0x80 or above, so it fails on its first.
+const fn is_printable_ascii(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !b.is_ascii_graphic() && b != b' ' {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -255,5 +309,105 @@ mod tests {
 
         assert_eq!(written, 0);
         assert_eq!(screen, Small::empty());
+    }
+
+    // The two real grids, ROWS first: the HUB75 panel and the ILI9341 at
+    // scale 3
+    type Hub75 = Screen<3, 10>;
+    type Ili9341 = Screen<10, 17>;
+
+    #[test]
+    fn an_empty_message_fits() {
+        assert!(Small::fits(&[]));
+    }
+
+    #[test]
+    fn a_message_with_fewer_lines_than_rows_fits() {
+        assert!(Small::fits(&["AB"]));
+    }
+
+    #[test]
+    fn a_message_that_exactly_fills_the_grid_fits() {
+        assert!(Small::fits(&["ABCDE", "ABCDE"]));
+    }
+
+    #[test]
+    fn one_line_too_many_does_not_fit() {
+        assert!(!Small::fits(&["A", "B", "C"]));
+    }
+
+    #[test]
+    fn a_line_one_character_too_long_does_not_fit() {
+        assert!(!Small::fits(&["ABCDEF"]));
+    }
+
+    #[test]
+    fn a_long_line_after_the_first_is_caught() {
+        assert!(!Small::fits(&["AB", "ABCDEF"]));
+    }
+
+    // Text rule: printable ASCII, ' ' (0x20) to '~' (0x7E), the same rule as
+    // `protocol`. Each line below is at most 5 bytes, so only the text rule
+    // can reject it.
+
+    #[test]
+    fn the_ends_of_printable_ascii_fit() {
+        assert!(Small::fits(&[" ~"]));
+    }
+
+    #[test]
+    fn a_line_with_spaces_fits() {
+        assert!(Small::fits(&["NO DA"]));
+    }
+
+    #[test]
+    fn a_newline_does_not_fit() {
+        assert!(!Small::fits(&["NO\nDA"]));
+    }
+
+    #[test]
+    fn control_characters_either_side_of_printable_ascii_do_not_fit() {
+        // 0x1F is just below ' ', 0x7F (DEL) just above '~'
+        assert!(!Small::fits(&["\x1F"]));
+        assert!(!Small::fits(&["\x7F"]));
+    }
+
+    #[test]
+    fn a_non_ascii_character_does_not_fit() {
+        // 4 characters, 5 bytes: short enough, but É isn't ASCII
+        assert!(!Small::fits(&["CAFÉ"]));
+    }
+
+    #[test]
+    fn a_non_printable_line_after_the_first_is_caught() {
+        assert!(!Small::fits(&["AB", "A\tB"]));
+    }
+
+    #[test]
+    fn a_message_for_the_hub75_fits_the_ili9341() {
+        let message = ["NO DATA", "CHECK", "SERVER"];
+
+        assert!(Hub75::fits(&message));
+        assert!(Ili9341::fits(&message));
+    }
+
+    #[test]
+    fn a_message_too_big_for_the_hub75_can_fit_the_ili9341() {
+        // 11 columns, and 4 lines
+        let too_wide = ["NETWORK ERR"];
+        let too_tall = ["A", "B", "C", "D"];
+
+        assert!(!Hub75::fits(&too_wide));
+        assert!(Ili9341::fits(&too_wide));
+        assert!(!Hub75::fits(&too_tall));
+        assert!(Ili9341::fits(&too_tall));
+    }
+
+    #[test]
+    fn fits_can_be_checked_at_compile_time() {
+        // Evaluated by the compiler: a wrong answer fails the build, not the
+        // test run
+        const { assert!(Hub75::fits(&["NO DATA"])) };
+        const { assert!(!Hub75::fits(&["NETWORK ERR"])) };
     }
 }
