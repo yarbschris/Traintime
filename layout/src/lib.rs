@@ -15,5 +15,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+pub mod draw;
 pub mod layout_state;
+pub mod messages;
 pub mod screen;

@@ -95,6 +95,11 @@ impl<const ROWS: usize, const COLS: usize> Screen<ROWS, COLS> {
         written
     }
 
+    pub fn write_center(&mut self, row: usize, text: &str, kind: Kind) -> usize {
+        let start = COLS.saturating_sub(text.chars().count()) / 2;
+        self.write(row, start, text, kind)
+    }
+
     /// The grid: rows from top to bottom, each with its cells from left to
     /// right.
     pub fn cells(&self) -> &[[Cell; COLS]; ROWS] {
@@ -306,6 +311,112 @@ mod tests {
         let mut screen = Small::empty();
 
         let written = screen.write(0, 0, "", Kind::Headsign);
+
+        assert_eq!(written, 0);
+        assert_eq!(screen, Small::empty());
+    }
+
+    // write_center: starts at (COLS - length) / 2, so an odd spare cell goes
+    // on the right. Otherwise it behaves like `write`.
+
+    #[test]
+    fn centered_text_with_an_odd_number_of_spare_cells_leans_left() {
+        let mut screen = Small::empty();
+
+        let written = screen.write_center(0, "AB", Kind::Status);
+
+        assert_eq!(written, 2);
+        assert_eq!(row_text(&screen, 0), " AB  ");
+    }
+
+    #[test]
+    fn centered_text_with_an_even_number_of_spare_cells_is_centered() {
+        let mut screen = Small::empty();
+
+        let written = screen.write_center(0, "ABC", Kind::Status);
+
+        assert_eq!(written, 3);
+        assert_eq!(row_text(&screen, 0), " ABC ");
+    }
+
+    #[test]
+    fn centered_text_one_short_of_the_row_starts_at_the_left_edge() {
+        let mut screen = Small::empty();
+
+        // One spare cell: the start column is 0, not 0 - 1
+        let written = screen.write_center(0, "ABCD", Kind::Status);
+
+        assert_eq!(written, 4);
+        assert_eq!(row_text(&screen, 0), "ABCD ");
+    }
+
+    #[test]
+    fn centered_text_that_exactly_fills_the_row_is_all_written() {
+        let mut screen = Small::empty();
+
+        let written = screen.write_center(0, "ABCDE", Kind::Status);
+
+        assert_eq!(written, 5);
+        assert_eq!(row_text(&screen, 0), "ABCDE");
+    }
+
+    #[test]
+    fn centered_text_too_long_for_the_row_starts_at_the_left_and_is_cut() {
+        let mut screen = Small::empty();
+
+        let written = screen.write_center(0, "ABCDEF", Kind::Status);
+
+        assert_eq!(written, 5);
+        assert_eq!(row_text(&screen, 0), "ABCDE");
+        assert_eq!(row_text(&screen, 1), "     ");
+    }
+
+    #[test]
+    fn centered_text_is_measured_in_characters_not_bytes() {
+        let mut screen = Small::empty();
+
+        // 1 character, 2 bytes: counting bytes would start it at column 1
+        let written = screen.write_center(0, "é", Kind::Status);
+
+        assert_eq!(written, 1);
+        assert_eq!(row_text(&screen, 0), "  é  ");
+    }
+
+    #[test]
+    fn centered_text_carries_the_kind_and_leaves_the_rest_of_the_row_alone() {
+        let mut screen = Small::empty();
+        screen.write(1, 0, "abcde", Kind::Headsign);
+
+        screen.write_center(1, "Z", Kind::Status);
+
+        assert_eq!(row_text(&screen, 1), "abZde");
+        assert_eq!(
+            row_kinds(&screen, 1),
+            [
+                Kind::Headsign,
+                Kind::Headsign,
+                Kind::Status,
+                Kind::Headsign,
+                Kind::Headsign
+            ]
+        );
+    }
+
+    #[test]
+    fn centered_empty_text_writes_nothing() {
+        let mut screen = Small::empty();
+
+        let written = screen.write_center(0, "", Kind::Status);
+
+        assert_eq!(written, 0);
+        assert_eq!(screen, Small::empty());
+    }
+
+    #[test]
+    fn centered_text_on_a_row_off_the_grid_writes_nothing() {
+        let mut screen = Small::empty();
+
+        let written = screen.write_center(2, "AB", Kind::Status);
 
         assert_eq!(written, 0);
         assert_eq!(screen, Small::empty());
