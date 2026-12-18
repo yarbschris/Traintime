@@ -95,6 +95,10 @@ impl<const ROWS: usize, const COLS: usize> Screen<ROWS, COLS> {
         written
     }
 
+    pub fn write_empty_cell(&mut self, row: usize, col: usize) -> usize {
+        self.write(row, col, " ", Kind::Empty)
+    }
+
     pub fn write_center(&mut self, row: usize, text: &str, kind: Kind) -> usize {
         let start = COLS.saturating_sub(text.chars().count()) / 2;
         self.write(row, start, text, kind)

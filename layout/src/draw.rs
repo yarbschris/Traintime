@@ -1,7 +1,45 @@
+use core::fmt::Write;
+use protocol::client_display::{ArrivalList, ClientDisplay};
+
 use crate::{
-    messages::ALL_MESSAGES,
+    layout_state::LayoutState,
+    messages::{
+        ALL_MESSAGES, CONFIG_ERROR, LOADING, NETWORK_ERROR, NO_FRAME_SINCE_BOOT, STALE,
+        WAITING_FOR_SELECTION,
+    },
     screen::{Kind, Screen},
 };
+
+const STALE_AFTER_SECS: u64 = 90;
+const STALE_AFTER_MS: u64 = STALE_AFTER_SECS * 1000;
+
+const MAX_MINUTES: u16 = u16::MAX / 60;
+const MINUTES_COLS: usize = MAX_MINUTES.ilog10() as usize + 1;
+const MIN_ARRIVAL_COLS: usize = 1 + MINUTES_COLS + 1;
+
+pub fn draw<const ROWS: usize, const COLS: usize>(
+    state: &LayoutState,
+    now_ms: u64,
+) -> Screen<ROWS, COLS> {
+    match state {
+        LayoutState::Received {
+            client_display,
+            received_at_ms,
+        } => {
+            if now_ms.saturating_sub(*received_at_ms) > STALE_AFTER_MS {
+                return status_screen(STALE);
+            }
+            match client_display {
+                ClientDisplay::WaitingForSelection => status_screen(WAITING_FOR_SELECTION),
+                ClientDisplay::Loading => status_screen(LOADING),
+                ClientDisplay::NetworkError => status_screen(NETWORK_ERROR),
+                ClientDisplay::ConfigError => status_screen(CONFIG_ERROR),
+                ClientDisplay::Arrivals(arrival_list) => arrivals_screen(arrival_list),
+            }
+        }
+        LayoutState::NoFrameSinceBoot => status_screen(NO_FRAME_SINCE_BOOT),
+    }
+}
 
 const fn all_fit<const ROWS: usize, const COLS: usize>() -> bool {
     let mut i = 0;
@@ -14,7 +52,49 @@ const fn all_fit<const ROWS: usize, const COLS: usize>() -> bool {
     true
 }
 
-pub fn status_screen<const ROWS: usize, const COLS: usize>(message: &[&str]) -> Screen<ROWS, COLS> {
+fn arrivals_screen<const ROWS: usize, const COLS: usize>(
+    arrival_list: &ArrivalList,
+) -> Screen<ROWS, COLS> {
+    const { assert!(COLS >= MIN_ARRIVAL_COLS, "grid too narrow to show arrivals") }
+    let mut screen = Screen::<ROWS, COLS>::empty();
+    let arrivals = arrival_list.as_slice();
+    for (row, arrival) in arrivals.iter().take(ROWS).enumerate() {
+        let mut curr = 0;
+
+        // Write Route
+        curr += screen.write(row, curr, arrival.route_id(), Kind::Route);
+        curr += screen.write_empty_cell(row, curr);
+
+        // Write Headsign
+        screen.write(row, curr, arrival.headsign(), Kind::Headsign);
+
+        // Write Time
+        let mins = arrival.seconds() / 60;
+        let mut arrival_time_buf = heapless::String::<MINUTES_COLS>::new();
+
+        let result = write!(arrival_time_buf, "{mins}");
+        debug_assert!(result.is_ok(), "MINUTES_COLS too small for {mins}");
+
+        curr = COLS.saturating_sub(arrival_time_buf.len());
+        if let Some(gap) = curr.checked_sub(1) {
+            screen.write_empty_cell(row, gap);
+        }
+
+        let kind = if let Some(delay_secs) = arrival.delay()
+            && delay_secs > 0
+        {
+            Kind::Delay
+        } else {
+            Kind::Mins
+        };
+        screen.write(row, curr, arrival_time_buf.as_str(), kind);
+    }
+    screen
+}
+
+pub(crate) fn status_screen<const ROWS: usize, const COLS: usize>(
+    message: &[&str],
+) -> Screen<ROWS, COLS> {
     const { assert!(all_fit::<ROWS, COLS>(), "a message does not fit the grid") };
 
     // center vertically
@@ -222,5 +302,166 @@ mod tests {
     fn message_text_is_tagged_status_on_both_grids() {
         assert_text_is_status_and_blank_rows_are_empty::<3, 10>();
         assert_text_is_status_and_blank_rows_are_empty::<10, 17>();
+    }
+
+    // draw: which screen a state shows at a given time
+
+    // The stale timeout. Swap for the crate's named const once it exists.
+    const STALE_AFTER_MS: u64 = 90_000;
+
+    fn received(client_display: ClientDisplay, received_at_ms: u64) -> LayoutState {
+        LayoutState::Received {
+            client_display,
+            received_at_ms,
+        }
+    }
+
+    fn arrivals(rows: &[(&str, &str, u16, Option<i16>)]) -> ClientDisplay {
+        ClientDisplay::Arrivals(ArrivalList::soonest(rows.iter().map(
+            |&(route, headsign, seconds, delay)| {
+                protocol::arrival::Arrival::new(route, headsign, seconds, delay).unwrap()
+            },
+        )))
+    }
+
+    #[test]
+    fn each_fresh_status_shows_its_message() {
+        let cases = [
+            (ClientDisplay::WaitingForSelection, WAITING_FOR_SELECTION),
+            (ClientDisplay::Loading, LOADING),
+            (ClientDisplay::NetworkError, NETWORK_ERROR),
+            (ClientDisplay::ConfigError, CONFIG_ERROR),
+        ];
+
+        for (client_display, message) in cases {
+            let screen: Hub75 = draw(&received(client_display.clone(), 1_000), 1_000);
+
+            assert_eq!(screen, status_screen(message), "{client_display:?}");
+        }
+    }
+
+    #[test]
+    fn no_frame_since_boot_shows_its_message() {
+        let screen: Hub75 = draw(&LayoutState::NoFrameSinceBoot, 1_000);
+
+        assert_eq!(screen, status_screen(NO_FRAME_SINCE_BOOT));
+    }
+
+    #[test]
+    fn a_stale_status_shows_the_stale_message() {
+        // The server died while the sign said Loading: it must not say
+        // Loading forever
+        let screen: Hub75 = draw(&received(ClientDisplay::Loading, 0), STALE_AFTER_MS + 1);
+
+        assert_eq!(screen, status_screen(STALE));
+    }
+
+    #[test]
+    fn stale_arrivals_show_the_stale_message() {
+        let state = received(arrivals(&[("A", "Far Rock", 300, None)]), 0);
+
+        let screen: Hub75 = draw(&state, STALE_AFTER_MS + 1);
+
+        assert_eq!(screen, status_screen(STALE));
+    }
+
+    #[test]
+    fn exactly_the_timeout_is_still_fresh() {
+        let screen: Hub75 = draw(&received(ClientDisplay::Loading, 0), STALE_AFTER_MS);
+
+        assert_eq!(screen, status_screen(LOADING));
+    }
+
+    #[test]
+    fn the_timeout_counts_from_the_receive_time() {
+        let at = 1_000_000;
+        let state = received(ClientDisplay::Loading, at);
+
+        let fresh: Hub75 = draw(&state, at + STALE_AFTER_MS);
+        let stale: Hub75 = draw(&state, at + STALE_AFTER_MS + 1);
+
+        assert_eq!(fresh, status_screen(LOADING));
+        assert_eq!(stale, status_screen(STALE));
+    }
+
+    #[test]
+    fn a_now_before_the_receive_time_counts_as_fresh() {
+        // Stamped just after `now` was read: milliseconds old, not stale,
+        // and the subtraction must not underflow
+        let screen: Hub75 = draw(&received(ClientDisplay::Loading, 5_000), 1_000);
+
+        assert_eq!(screen, status_screen(LOADING));
+    }
+
+    // Delay is color only: a late train's minutes are tagged Delay instead
+    // of Mins (decision 2026-12-18). Each case is far from any sensible
+    // threshold, so these hold whatever the threshold turns out to be.
+
+    fn minute_kinds(delay: Option<i16>) -> Vec<Kind> {
+        // A headsign without digits, so every digit on the row is minutes
+        let state = received(arrivals(&[("A", "Far Rock", 300, delay)]), 0);
+        let screen: Hub75 = draw(&state, 0);
+
+        screen.cells()[0]
+            .iter()
+            .filter(|cell| cell.ch().is_ascii_digit())
+            .map(Cell::kind)
+            .collect()
+    }
+
+    #[test]
+    fn a_train_running_well_late_has_its_minutes_tagged_delay() {
+        let kinds = minute_kinds(Some(600));
+
+        assert!(!kinds.is_empty(), "no minutes on the row");
+        assert!(kinds.iter().all(|&kind| kind == Kind::Delay), "{kinds:?}");
+    }
+
+    #[test]
+    fn a_train_on_time_has_its_minutes_tagged_mins() {
+        let kinds = minute_kinds(Some(0));
+
+        assert!(!kinds.is_empty(), "no minutes on the row");
+        assert!(kinds.iter().all(|&kind| kind == Kind::Mins), "{kinds:?}");
+    }
+
+    #[test]
+    fn a_train_running_early_has_its_minutes_tagged_mins() {
+        let kinds = minute_kinds(Some(-120));
+
+        assert!(!kinds.is_empty(), "no minutes on the row");
+        assert!(kinds.iter().all(|&kind| kind == Kind::Mins), "{kinds:?}");
+    }
+
+    // The longest minutes the type allows: u16::MAX seconds is 1092 minutes,
+    // 4 digits, the width MINUTES_COLS is derived from. If MINUTES_COLS is
+    // ever too small, the write into the buffer fails and the minutes
+    // vanish from the row, so this fails.
+    fn assert_the_most_minutes_end_in_the_last_column<const ROWS: usize, const COLS: usize>() {
+        let state = received(arrivals(&[("A", "Far Rockaway", u16::MAX, None)]), 0);
+
+        let screen: Screen<ROWS, COLS> = draw(&state, 0);
+
+        let row = row_text(&screen.cells()[0]);
+        assert!(row.ends_with(" 1092"), "{row:?} on {ROWS}x{COLS}");
+        assert!(row.starts_with('A'), "{row:?} on {ROWS}x{COLS}");
+    }
+
+    #[test]
+    fn the_most_minutes_end_in_the_last_column_on_the_hub75() {
+        assert_the_most_minutes_end_in_the_last_column::<3, 10>();
+    }
+
+    #[test]
+    fn the_most_minutes_end_in_the_last_column_on_the_ili9341() {
+        assert_the_most_minutes_end_in_the_last_column::<10, 17>();
+    }
+
+    #[test]
+    fn a_train_with_no_delay_reported_has_its_minutes_tagged_mins() {
+        let kinds = minute_kinds(None);
+
+        assert!(!kinds.is_empty(), "no minutes on the row");
+        assert!(kinds.iter().all(|&kind| kind == Kind::Mins), "{kinds:?}");
     }
 }
