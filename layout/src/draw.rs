@@ -1,3 +1,6 @@
+//! Turns the sign's state into a [`Screen`]: arrival rows, or a status
+//! message.
+
 use core::fmt::Write;
 use protocol::client_display::{ArrivalList, ClientDisplay};
 
@@ -10,13 +13,24 @@ use crate::{
     screen::{Kind, Screen},
 };
 
+/// How long a frame stays fresh. Should be several of the server's
+/// heartbeats, so one missed frame never trips it.
 const STALE_AFTER_SECS: u64 = 90;
 const STALE_AFTER_MS: u64 = STALE_AFTER_SECS * 1000;
 
+/// The most minutes an arrival can show: `seconds` is a `u16`.
 const MAX_MINUTES: u16 = u16::MAX / 60;
+/// Cells for the widest minutes.
 const MINUTES_COLS: usize = MAX_MINUTES.ilog10() as usize + 1;
+/// The narrowest row that shows a route and the widest minutes without
+/// them overlapping: route (1) + minutes + gap (1).
 const MIN_ARRIVAL_COLS: usize = 1 + MINUTES_COLS + 1;
 
+/// The screen for `state` at `now_ms`.
+///
+/// A frame older than the stale timeout shows the stale message, whatever
+/// it held. `now_ms` comes from the same monotonic clock as the frame's
+/// `received_at_ms`; an earlier `now_ms` counts as fresh.
 pub fn draw<const ROWS: usize, const COLS: usize>(
     state: &LayoutState,
     now_ms: u64,
@@ -41,6 +55,7 @@ pub fn draw<const ROWS: usize, const COLS: usize>(
     }
 }
 
+/// Whether every message in [`ALL_MESSAGES`] fits the grid.
 const fn all_fit<const ROWS: usize, const COLS: usize>() -> bool {
     let mut i = 0;
     while i < ALL_MESSAGES.len() {
@@ -52,6 +67,10 @@ const fn all_fit<const ROWS: usize, const COLS: usize>() -> bool {
     true
 }
 
+/// One arrival per row, soonest first: the route, the headsign, then the
+/// minutes in the last columns. The minutes are written last, so a long
+/// headsign is cut to make room. A late train's minutes are
+/// [`Kind::Delay`].
 fn arrivals_screen<const ROWS: usize, const COLS: usize>(
     arrival_list: &ArrivalList,
 ) -> Screen<ROWS, COLS> {
@@ -92,6 +111,7 @@ fn arrivals_screen<const ROWS: usize, const COLS: usize>(
     screen
 }
 
+/// `message`, one line per row, centered both ways.
 pub(crate) fn status_screen<const ROWS: usize, const COLS: usize>(
     message: &[&str],
 ) -> Screen<ROWS, COLS> {

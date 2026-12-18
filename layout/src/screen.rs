@@ -12,7 +12,7 @@ pub enum Kind {
     Headsign,
     /// Minutes until the train arrives.
     Mins,
-    /// How late or early the train is running.
+    /// Minutes until a train that's running late.
     Delay,
     /// Nothing to draw. A driver can skip these cells or clear them to the
     /// background.
@@ -95,10 +95,13 @@ impl<const ROWS: usize, const COLS: usize> Screen<ROWS, COLS> {
         written
     }
 
+    /// Blanks one cell, as [`Kind::Empty`]. Returns 1, or 0 off the grid.
     pub fn write_empty_cell(&mut self, row: usize, col: usize) -> usize {
         self.write(row, col, " ", Kind::Empty)
     }
 
+    /// Like [`Screen::write`], but centered in the row. An odd spare cell
+    /// goes on the right; text too long for the row starts at column 0.
     pub fn write_center(&mut self, row: usize, text: &str, kind: Kind) -> usize {
         let start = COLS.saturating_sub(text.chars().count()) / 2;
         self.write(row, start, text, kind)
