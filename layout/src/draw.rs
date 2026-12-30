@@ -259,32 +259,29 @@ mod tests {
 
     #[test]
     fn on_the_hub75_one_line_is_in_the_middle_row() {
-        assert_eq!(text_rows(&status_screen::<3, 10>(&["Loading"])), [1]);
+        assert_eq!(text_rows(&status_screen::<3, 10>(LOADING)), [1]);
     }
 
     #[test]
     fn on_the_hub75_two_lines_leave_the_bottom_row_blank() {
-        assert_eq!(
-            text_rows(&status_screen::<3, 10>(&["Network", "Error"])),
-            [0, 1]
-        );
+        assert_eq!(text_rows(&status_screen::<3, 10>(NETWORK_ERROR)), [0, 1]);
     }
 
     #[test]
     fn on_the_hub75_three_lines_fill_the_screen() {
-        let screen = status_screen::<3, 10>(&["Waiting", "For", "Selection"]);
+        let screen = status_screen::<3, 10>(WAITING_FOR_SELECTION);
 
         assert_eq!(text_rows(&screen), [0, 1, 2]);
     }
 
     #[test]
     fn on_the_ili9341_one_line_has_four_rows_above_and_five_below() {
-        assert_eq!(text_rows(&status_screen::<10, 17>(&["Loading"])), [4]);
+        assert_eq!(text_rows(&status_screen::<10, 17>(LOADING)), [4]);
     }
 
     #[test]
     fn on_the_ili9341_three_lines_are_rows_three_to_five() {
-        let screen = status_screen::<10, 17>(&["Waiting", "For", "Selection"]);
+        let screen = status_screen::<10, 17>(WAITING_FOR_SELECTION);
 
         assert_eq!(text_rows(&screen), [3, 4, 5]);
     }
@@ -299,7 +296,7 @@ mod tests {
     }
 
     // Every letter is Status, and a row without text is left Empty. A space
-    // inside a line ("No Data") is Status too, so spaces in a row with text
+    // inside a line ("NO DATA") is Status too, so spaces in a row with text
     // aren't checked.
     fn assert_text_is_status_and_blank_rows_are_empty<const ROWS: usize, const COLS: usize>() {
         for message in ALL_MESSAGES {
@@ -325,9 +322,6 @@ mod tests {
     }
 
     // draw: which screen a state shows at a given time
-
-    // The stale timeout. Swap for the crate's named const once it exists.
-    const STALE_AFTER_MS: u64 = 90_000;
 
     fn received(client_display: ClientDisplay, received_at_ms: u64) -> LayoutState {
         LayoutState::Received {
