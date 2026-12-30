@@ -25,11 +25,11 @@
 //! For example, [`ClientDisplay::WaitingForSelection`] (variant `00`):
 //!
 //! ```text
-//! unencoded:     01 00 BE 23 C2 58
-//!                ^^ ^^ ^^^^^^^^^^^ CRC 0x58C223BE
+//! unencoded:     02 00 7D 70 EF 73
+//!                ^^ ^^ ^^^^^^^^^^^ CRC 0x73EF707D
 //!                |  payload
 //!                version
-//! on wire: 00 02 01 05 BE 23 C2 58 00
+//! on wire: 00 02 02 05 7D 70 EF 73 00
 //!          ^^ ^^    ^^             ^^ trailing delimiter
 //!          |  COBS code bytes
 //!          leading delimiter
@@ -62,7 +62,7 @@ pub const MAX_BYTES_ON_WIRE: usize = DELIMITER_LEN + max_encoded_len(UNENCODED_M
 pub const MAX_FRAME_LEN: usize = MAX_BYTES_ON_WIRE - (2 * DELIMITER_LEN);
 /// First byte of a frame before COBS, encodes the frame version. Frames with unrecognized version
 /// are dropped. Bumped on breaking changes.
-pub const VERSION_BYTE: u8 = 1;
+pub const VERSION_BYTE: u8 = 2;
 
 const BAUD_RATE: usize = 115_200;
 // 8N1: a start bit, 8 data bits and a stop bit
@@ -100,7 +100,7 @@ const _: () = assert!(
 /// let mut out = [0u8; MAX_BYTES_ON_WIRE];
 /// let on_wire = frame::encode(&ClientDisplay::WaitingForSelection, &mut out)?;
 ///
-/// assert_eq!(on_wire, [0x00, 0x02, 0x01, 0x05, 0xBE, 0x23, 0xC2, 0x58, 0x00]);
+/// assert_eq!(on_wire, [0x00, 0x02, 0x02, 0x05, 0x7D, 0x70, 0xEF, 0x73, 0x00]);
 /// # Ok::<(), frame::EncodeError>(())
 /// ```
 pub fn encode<'a>(
@@ -179,7 +179,7 @@ pub fn encode<'a>(
 /// use protocol::frame;
 ///
 /// // WaitingForSelection, as on the wire, with the delimiter stripped
-/// let mut buf = [0x02, 0x01, 0x05, 0xBE, 0x23, 0xC2, 0x58];
+/// let mut buf = [0x02, 0x02, 0x05, 0x7D, 0x70, 0xEF, 0x73];
 ///
 /// assert_eq!(frame::decode(&mut buf), Ok(ClientDisplay::WaitingForSelection));
 /// ```
@@ -337,8 +337,10 @@ mod tests {
     }
 
     // The CRCs in the golden frames come from Python, over the version byte
-    // and the payload: hex(zlib.crc32(bytes([0x01, 0x00]))) == 0x58c223be.
+    // and the payload: hex(zlib.crc32(bytes([0x02, 0x00]))) == 0x73ef707d.
     // If one of these fails, the wire format changed: bump the version.
+    // The version is a literal, not `VERSION_BYTE`, so these pin the bytes on
+    // the wire and a bump has to update them by hand, CRCs included.
 
     #[test]
     fn waiting_for_selection_encodes_to_known_bytes() {
@@ -346,9 +348,9 @@ mod tests {
         let expected = [
             0x00,                   // leading delimiter
             0x02,                   // code byte
-            0x01,                   // version
+            0x02,                   // version
             0x05,                   // code byte, standing in for variant 0x00
-            0xBE, 0x23, 0xC2, 0x58, // CRC 0x58C223BE, little-endian
+            0x7D, 0x70, 0xEF, 0x73, // CRC 0x73EF707D, little-endian
             0x00,                   // delimiter
         ];
 
@@ -361,9 +363,9 @@ mod tests {
         let expected = [
             0x00,                   // leading delimiter
             0x07,                   // code byte
-            0x01,                   // version
+            0x02,                   // version
             0x01,                   // variant: Loading
-            0x28, 0x13, 0xC5, 0x2F, // CRC 0x2FC51328, little-endian
+            0xEB, 0x40, 0xE8, 0x04, // CRC 0x04E840EB, little-endian
             0x00,                   // delimiter
         ];
 
@@ -379,7 +381,7 @@ mod tests {
         let expected = [
             0x00,                   // leading delimiter
             0x1B,                   // code byte
-            0x01,                   // version
+            0x02,                   // version
             0x04,                   // variant: Arrivals
             0x01,                   // list length: 1
             0x02, b'G', b'S',       // route_id: len 2
@@ -387,9 +389,9 @@ mod tests {
             b'G', b'r', b'a', b'n', b'd', b' ',
             b'C', b'e', b'n', b't', b'r', b'a', b'l', b'-', b'4', b'2', b' ',
             b'S', b't',
-            0x01,                   // code byte, standing in for minutes 0
+            0x01,                   // code byte, standing in for seconds 0
             0x05,                   // code byte, standing in for delay None
-            0xA8, 0xB5, 0x48, 0xB1, // CRC 0xB148B5A8, little-endian
+            0x8F, 0xB2, 0x96, 0xB3, // CRC 0xB396B28F, little-endian
             0x00,                   // delimiter
         ];
 
@@ -398,15 +400,16 @@ mod tests {
 
     #[test]
     fn zero_byte_in_the_crc_is_stuffed() {
-        // Chosen because its CRC, 0x00AD5F62, has a zero byte, which lands
+        // Chosen because its CRC, 0x004C7A06, has a zero byte, which lands
         // last. A CRC appended after COBS would put a stray 00 on the wire.
-        let display = arrivals(&[Arrival::new("6", "Pelham Bay Park", 38, None).unwrap()]);
+        // 1062 s is over 127, so this also pins a two-byte varint.
+        let display = arrivals(&[Arrival::new("6", "Pelham Bay Park", 1062, None).unwrap()]);
 
         #[rustfmt::skip]
         let expected = [
             0x00,                   // leading delimiter
-            0x17,                   // code byte
-            0x01,                   // version
+            0x18,                   // code byte
+            0x02,                   // version
             0x04,                   // variant: Arrivals
             0x01,                   // list length: 1
             0x01, b'6',             // route_id: len 1
@@ -414,9 +417,9 @@ mod tests {
             b'P', b'e', b'l', b'h', b'a', b'm', b' ',
             b'B', b'a', b'y', b' ',
             b'P', b'a', b'r', b'k',
-            0x26,                   // minutes: 38
+            0xA6, 0x08,             // seconds: 1062, varint
             0x04,                   // code byte, standing in for delay None
-            0x62, 0x5F, 0xAD,       // CRC 0x00AD5F62, little-endian, first 3 bytes
+            0x06, 0x7A, 0x4C,       // CRC 0x004C7A06, little-endian, first 3 bytes
             0x01,                   // code byte, standing in for the CRC's 0x00
             0x00,                   // delimiter
         ];
@@ -517,19 +520,19 @@ mod tests {
         // Same golden frames as the encode tests, without the delimiters, so
         // decode is checked against fixed bytes and not only against encode.
         assert_eq!(
-            decode_copy(&[0x02, 0x01, 0x05, 0xBE, 0x23, 0xC2, 0x58]),
+            decode_copy(&[0x02, 0x02, 0x05, 0x7D, 0x70, 0xEF, 0x73]),
             Ok(ClientDisplay::WaitingForSelection)
         );
         assert_eq!(
-            decode_copy(&[0x07, 0x01, 0x01, 0x28, 0x13, 0xC5, 0x2F]),
+            decode_copy(&[0x07, 0x02, 0x01, 0xEB, 0x40, 0xE8, 0x04]),
             Ok(ClientDisplay::Loading)
         );
     }
 
     #[test]
     fn decodes_a_crc_with_a_zero_byte() {
-        // CRC 0x00AD5F62, see `zero_byte_in_the_crc_is_stuffed`.
-        let display = arrivals(&[Arrival::new("6", "Pelham Bay Park", 38, None).unwrap()]);
+        // CRC 0x004C7A06, see `zero_byte_in_the_crc_is_stuffed`.
+        let display = arrivals(&[Arrival::new("6", "Pelham Bay Park", 1062, None).unwrap()]);
 
         assert_eq!(decode_copy(&encoded_frame(&display)), Ok(display));
     }

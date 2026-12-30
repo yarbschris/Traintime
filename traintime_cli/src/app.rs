@@ -3,7 +3,7 @@
 //! event loop to carry out.
 
 use std::cell::Cell;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use traintime_server::config::SupportedTransitSystem as Sys;
@@ -57,9 +57,24 @@ pub struct Station {
 pub struct Arrival {
     pub route: String,
     pub headsign: String,
-    pub mins: i64,
+    /// When the train arrives, in Unix seconds
+    pub arrival_time: u64,
     /// Seconds behind schedule (negative when early), when the feed reports it
     pub delay: Option<i32>,
+}
+
+impl Arrival {
+    /// Whole minutes until arrival, rounded down; 0 once the train is due or past
+    pub fn mins_until(&self, now: u64) -> u64 {
+        self.arrival_time.saturating_sub(now) / 60
+    }
+}
+
+/// The current time in Unix seconds. A clock set before 1970 reads as 0.
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -198,11 +213,12 @@ impl App {
             .map(|p| Arrival {
                 route: p.route_id.0.clone(),
                 headsign: p.trip_headsign.0.clone(),
-                mins: p.mins_until_arrival,
+                arrival_time: p.arrival_time,
                 delay: p.delay,
             })
             .collect();
-        arrivals.sort_by_key(|a| a.mins);
+        // The board skips departed trains with a binary search, which needs this order
+        arrivals.sort_by_key(|a| a.arrival_time);
         self.arrivals = arrivals;
         self.arrivals_at = Some(Instant::now());
         self.awaiting = false;
@@ -443,11 +459,13 @@ pub mod fixtures {
         }
     }
 
-    pub fn arrival(route: &str, headsign: &str, mins: i64, delay: Option<i32>) -> Arrival {
+    /// An arrival `mins` minutes from now. The extra 30 s keeps it inside that minute,
+    /// so a test that renders a moment later still reads `mins`.
+    pub fn arrival(route: &str, headsign: &str, mins: u64, delay: Option<i32>) -> Arrival {
         Arrival {
             route: route.to_string(),
             headsign: headsign.to_string(),
-            mins,
+            arrival_time: unix_now() + mins * 60 + 30,
             delay,
         }
     }
@@ -486,6 +504,23 @@ mod tests {
         for c in text.chars() {
             press(app, KeyCode::Char(c));
         }
+    }
+
+    #[test]
+    fn minutes_round_down_and_stop_at_zero() {
+        let at = |arrival_time| Arrival {
+            route: "F".to_string(),
+            headsign: "Jamaica-179 St".to_string(),
+            arrival_time,
+            delay: None,
+        };
+        let now = 1_000_000;
+        assert_eq!(at(now + 239).mins_until(now), 3);
+        assert_eq!(at(now + 240).mins_until(now), 4);
+        assert_eq!(at(now + 59).mins_until(now), 0);
+        assert_eq!(at(now).mins_until(now), 0);
+        // Departed since the poll: no underflow
+        assert_eq!(at(now - 30).mins_until(now), 0);
     }
 
     #[test]

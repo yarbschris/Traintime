@@ -4,7 +4,7 @@ use gtfs_rt_decode::gtfs_rt_types::{FeedEntity, trip_descriptor, trip_update::st
 pub struct TraintimePacket {
     pub route_id: gtfs::RouteID,
     pub trip_headsign: gtfs::StationName,
-    pub mins_until_arrival: i64,
+    pub arrival_time: u64,
     pub delay: Option<i32>,
 }
 
@@ -15,7 +15,7 @@ impl std::fmt::Display for TraintimePacket {
             "Line: {} to {}\nMinutes: {}\nDelay: {}\n",
             self.route_id,
             self.trip_headsign,
-            self.mins_until_arrival,
+            self.arrival_time,
             self.delay.unwrap_or(0),
         )
     }
@@ -76,7 +76,8 @@ pub fn feed_entity_to_packet(
     if secs_until.is_negative() {
         return None;
     };
-    let mins_until = secs_until / 60;
+
+    let arrival_time = u64::try_from(arrival_time).ok()?;
 
     Some(TraintimePacket {
         route_id: gtfs::RouteID(trip_update.trip.route_id.as_ref()?.clone()),
@@ -89,7 +90,7 @@ pub fn feed_entity_to_packet(
                 String::from("Unknown, ID: ") + last_stop_id,
             ))
             .clone(),
-        mins_until_arrival: mins_until,
+        arrival_time,
         delay: next_update
             .arrival
             .and_then(|stop_time_event| stop_time_event.delay)
@@ -187,14 +188,15 @@ mod tests {
         let packet = packet_at_test_stop_2(&entity).expect("packet should be built");
 
         assert_eq!(packet.route_id, gtfs::RouteID(String::from("F")));
-        assert_eq!(packet.mins_until_arrival, 10);
+        assert_eq!(packet.arrival_time, NOW + 600);
         assert_eq!(packet.delay, Some(45));
         // Headsign is the name of the last stop in the update
         assert_eq!(packet.trip_headsign, gtfs::StationName::from("Test Stop 3"));
     }
 
     #[test]
-    fn minutes_until_arrival_round_down() {
+    fn arrival_time_keeps_the_seconds() {
+        // 10 min 59 s: nothing rounds it to whole minutes
         let entity = entity(
             Some("F"),
             vec![
@@ -205,7 +207,7 @@ mod tests {
 
         let packet = packet_at_test_stop_2(&entity).expect("packet should be built");
 
-        assert_eq!(packet.mins_until_arrival, 10);
+        assert_eq!(packet.arrival_time, NOW + 659);
     }
 
     #[test]
@@ -224,7 +226,7 @@ mod tests {
 
         let packet = packet_at_test_stop_2(&entity).expect("packet should be built");
 
-        assert_eq!(packet.mins_until_arrival, 2);
+        assert_eq!(packet.arrival_time, NOW + 120);
     }
 
     // First stops of a trip typically carry only a departure
@@ -240,7 +242,7 @@ mod tests {
 
         let packet = packet_at_test_stop_2(&entity).expect("packet should be built");
 
-        assert_eq!(packet.mins_until_arrival, 2);
+        assert_eq!(packet.arrival_time, NOW + 120);
         assert_eq!(packet.delay, None);
     }
 
@@ -328,7 +330,7 @@ mod tests {
             packet.trip_headsign,
             gtfs::StationName::from("Unknown, ID: 999N")
         );
-        assert_eq!(packet.mins_until_arrival, 10);
+        assert_eq!(packet.arrival_time, NOW + 600);
     }
 
     #[test]
@@ -383,6 +385,6 @@ mod tests {
 
         let packet = packet_at_test_stop_2(&entity).expect("packet should be built");
 
-        assert_eq!(packet.mins_until_arrival, 10);
+        assert_eq!(packet.arrival_time, NOW + 600);
     }
 }

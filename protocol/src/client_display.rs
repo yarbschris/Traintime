@@ -115,12 +115,12 @@ mod tests {
         ArrivalList::soonest(arrivals.iter().cloned())
     }
 
-    fn due_in(minutes: u16) -> Arrival {
-        Arrival::new("6", "Pelham Bay Park", minutes, None).unwrap()
+    fn due_in(seconds: u16) -> Arrival {
+        Arrival::new("6", "Pelham Bay Park", seconds, None).unwrap()
     }
 
-    fn minutes_of(list: &ArrivalList) -> std::vec::Vec<u16> {
-        list.as_slice().iter().map(Arrival::minutes).collect()
+    fn seconds_of(list: &ArrivalList) -> std::vec::Vec<u16> {
+        list.as_slice().iter().map(Arrival::seconds).collect()
     }
 
     fn encode(display: &ClientDisplay) -> std::vec::Vec<u8> {
@@ -136,7 +136,7 @@ mod tests {
     fn soonest_keeps_every_arrival_under_the_limit_in_order() {
         let list = ArrivalList::soonest([due_in(2), due_in(5), due_in(9)]);
 
-        assert_eq!(minutes_of(&list), [2, 5, 9]);
+        assert_eq!(seconds_of(&list), [2, 5, 9]);
     }
 
     #[test]
@@ -153,7 +153,7 @@ mod tests {
         let list = ArrivalList::soonest(over_limit);
 
         let expected: std::vec::Vec<u16> = (0..MAX_ARRIVALS as u16).collect();
-        assert_eq!(minutes_of(&list), expected);
+        assert_eq!(seconds_of(&list), expected);
     }
 
     #[test]
@@ -162,9 +162,9 @@ mod tests {
         // conversion logs a warning. Pulling a 9th item would convert (and
         // maybe warn about) an arrival that can never be shown.
         let mut pulled = 0;
-        let arrivals = (0..20).map(|minutes| {
+        let arrivals = (0..20).map(|seconds| {
             pulled += 1;
-            due_in(minutes)
+            due_in(seconds)
         });
 
         let list = ArrivalList::soonest(arrivals);
@@ -256,7 +256,7 @@ mod tests {
         // protocol (see the design decision).
         fn arrivals_frame(count: usize) -> std::vec::Vec<u8> {
             let mut bytes = std::vec![0x04, count as u8];
-            // The smallest arrival: empty route, empty headsign, 0 minutes, None.
+            // The smallest arrival: empty route, empty headsign, 0 seconds, None.
             for _ in 0..count {
                 bytes.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
             }
